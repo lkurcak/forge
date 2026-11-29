@@ -172,6 +172,10 @@ fn plan(gh: &Gh, manifest: &Manifest, repo: &Repo, named: bool) -> Result<Plan> 
     if gh.file(&full, "Cargo.lock", None)?.is_none() {
         return Ok(Plan::NoLock);
     }
+    let info = gh.get(&format!("repos/{full}"))?;
+    if info["archived"] == true {
+        return Ok(Plan::Skip(crate::reconcile::ARCHIVED.to_owned()));
+    }
     if let Some(url) = gh.open_pr_from(&full, BRANCH)? {
         return Ok(Plan::Skip(format!("{url} is still open")));
     }
@@ -186,7 +190,6 @@ fn plan(gh: &Gh, manifest: &Manifest, repo: &Repo, named: bool) -> Result<Plan> 
             "tagged {tag}, and no open Dependabot alerts"
         )));
     }
-    let info = gh.get(&format!("repos/{full}"))?;
     Ok(Plan::Update(Target {
         branch: info["default_branch"]
             .as_str()
