@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
 ### Added
 
 - The shared Rust and T CI skip their checks on a pull request or push
@@ -22,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An archived repo in the manifest gets one line from `forge check` and
+  `forge apply`, "archived: take it out of the manifest", instead of an
+  error from each setting they tried to read or change. `forge deps` and
+  `forge bump` leave it alone. Archived repos are read-only, and forge
+  already left them out of the repos it lists and scans.
 - The shared Rust CI tests the MSRV only when the call sets `msrv: true`,
   meant for libraries. It used to whenever Cargo.toml set `rust-version`:
   a second full Linux test run, often the slowest job, that an application
@@ -248,7 +255,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/lkurcak/forge/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/lkurcak/forge/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/lkurcak/forge/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/lkurcak/forge/compare/v0.9.2...v0.10.0

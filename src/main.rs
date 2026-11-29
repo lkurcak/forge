@@ -426,6 +426,9 @@ fn bump(gh: &Gh, manifest: &Manifest, names: &[String], dry_run: bool) -> Result
                 pins::behind(gh, &manifest.owner, &repo.name, file, pin, latest).and_then(|b| {
                     match b {
                         None => Ok(None),
+                        Some(_) if archived(gh, &manifest.owner, &repo.name)? => {
+                            Ok(Some(reconcile::ARCHIVED.to_owned()))
+                        }
                         Some(_) if dry_run => Ok(Some("would open a PR".to_owned())),
                         Some(b) => Ok(Some(
                             pins::bump(gh, &manifest.owner, pin, &b)?
@@ -451,6 +454,11 @@ fn bump(gh: &Gh, manifest: &Manifest, names: &[String], dry_run: bool) -> Result
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Whether the repo is archived, and so can't take a PR.
+fn archived(gh: &Gh, owner: &str, name: &str) -> Result<bool> {
+    Ok(gh.get(&format!("repos/{owner}/{name}"))?["archived"] == true)
 }
 
 fn stale(gh: &Gh, manifest: &Manifest, days: i64) -> Result<ExitCode> {

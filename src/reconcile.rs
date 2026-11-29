@@ -28,6 +28,9 @@ impl Mode {
 /// repos: a skipped check counts as passed.
 const PR_TITLE_RULESET: &str = "require-pr-title";
 
+/// What `forge check` says of an archived repo in the manifest.
+pub const ARCHIVED: &str = "archived: take it out of the manifest";
+
 /// What reconciling one repository found.
 #[derive(Default)]
 pub struct Outcome {
@@ -54,6 +57,21 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
     let base = format!("repos/{owner}/{}", repo.name);
     let mut outcome = Outcome::default();
 
+    // Everything below needs to know whether the repo is public.
+    let actual = match gh.get(&base) {
+        Ok(actual) => actual,
+        Err(err) => {
+            outcome.errors.push(format!("{err:#}"));
+            return outcome;
+        }
+    };
+    // An archived repo is read-only, so there's nothing to keep in line, and
+    // every write would fail. forge leaves out archived repos everywhere else.
+    if actual["archived"] == true {
+        outcome.manual.push(ARCHIVED.to_owned());
+        return outcome;
+    }
+
     let mut calls = Vec::new();
     for workflow in &manifest.workflows {
         let call = match workflow.call(gh, owner, &repo.name) {
@@ -65,24 +83,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
         };
         calls.push(call);
     }
-    for (file, pin, latest) in &manifest.pins {
-        let Some(latest) = latest else { continue };
-        match crate::pins::behind(gh, owner, &repo.name, file, pin, latest) {
-            Ok(Some(b)) => outcome
-                .behind
-                .push(crate::pins::describe(file, pin, &b.pinned, latest)),
-            Ok(None) => {}
-            Err(err) => outcome.errors.push(format!("{file}: {err:#}")),
-        }
-    }
-    // Everything below needs to know whether the repo is public.
-    let actual = match gh.get(&base) {
-        Ok(actual) => actual,
-        Err(err) => {
-            outcome.errors.push(format!("{err:#}"));
-            return outcome;
-        }
-    };
+    pins_behind(gh, manifest, repo, &mut outcome);
     let public = actual["private"] == false;
     workflows_drift(gh, manifest, repo, &calls, &actual, &mut outcome);
 
@@ -163,6 +164,20 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
     }
 
     outcome
+}
+
+/// The repo's `[pins]` that are behind the release they pin.
+fn pins_behind(gh: &Gh, manifest: &Manifest, repo: &Repo, outcome: &mut Outcome) {
+    for (file, pin, latest) in &manifest.pins {
+        let Some(latest) = latest else { continue };
+        match crate::pins::behind(gh, &manifest.owner, &repo.name, file, pin, latest) {
+            Ok(Some(b)) => outcome
+                .behind
+                .push(crate::pins::describe(file, pin, &b.pinned, latest)),
+            Ok(None) => {}
+            Err(err) => outcome.errors.push(format!("{file}: {err:#}")),
+        }
+    }
 }
 
 /// What's wrong with the repo's workflows: its calls of shared workflows,

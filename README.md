@@ -395,6 +395,10 @@ still only published from tags. On a private repo, that rule needs
 - With `private_ci` set, a private repo's workflow that built the same
   commit more than once in the last week: a branch and a tag pushed
   together each start a run of a workflow both trigger, and both are billed.
+- A repo that's been archived. It's read-only, so there's nothing to keep
+  in line: take it out of the manifest. `forge apply`, `forge deps` and
+  `forge bump` leave it alone, and if it's unarchived, `forge list` shows it
+  among the repos the manifest doesn't cover.
 
 ## Credentials
 
