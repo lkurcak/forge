@@ -17,6 +17,12 @@ name: Rust CI
 # Rust; it doubles the Linux tests, so an application built on recent stable
 # is better off without it.
 #
+# The tests run under `cargo test`, not cargo-nextest. Tried on 2026-11-29,
+# nextest made t-lang's slowest job slower (25.5 minutes against 17.9 on
+# Linux): it runs each test in a process of its own, and t-lang checks its
+# libraries once per process, for every test in it. Every other repo's tests
+# take seconds either way.
+#
 # A repo shipping a container image lets the call publish packages:
 #
 #   jobs:
