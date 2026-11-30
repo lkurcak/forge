@@ -23,6 +23,25 @@ name: Rust CI
 # libraries once per process, for every test in it. Every other repo's tests
 # take seconds either way.
 #
+# cargo runs a package's test binaries one after another, so a repo with a few
+# long ones waits for their sum. `slow-tests` names integration tests that
+# each get a Linux job of their own, `test (NAME)`, beside the Linux test job,
+# which runs everything else: the wait is then for the longest.
+#
+#   with:
+#     slow-tests: generated golden
+#
+# A name is a test target's, as `cargo test --test NAME` takes it: tests/NAME.rs,
+# tests/NAME/main.rs or a [[test]]'s name. cargo can't leave a test out, so
+# the Linux test job builds them all, then has cargo start each test binary
+# through a script (its `runner` setting) that passes the slow ones by, so
+# nothing else is left out, whatever the targets. The doc tests run after,
+# without it: rustdoc runs them all in one process under a runner. macOS and
+# Windows run every test in one job, as before: a test that takes long is
+# mostly the same on every platform, which the repo can say
+# (`#[cfg_attr(not(target_os = "linux"), ignore)]`), and GitHub runs at most
+# five macOS jobs at once. So do the MSRV job and light's one job.
+#
 # A repo shipping a container image lets the call publish packages:
 #
 #   jobs:
@@ -183,6 +202,14 @@ on:
           checks, and `ok` passes. See the header.
         type: string
         default: ""
+      slow-tests:
+        description: >-
+          Integration tests that take long, by the name `cargo test --test`
+          takes, separated by spaces: on Linux each runs in a job of its
+          own, and the test job runs everything else. Not with light. See
+          the header.
+        type: string
+        default: ""
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -209,6 +236,7 @@ jobs:
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     outputs:
       checked: ${{ steps.changes.outputs.checked }}
+      slow-tests: ${{ steps.slow-tests.outputs.json }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -271,6 +299,22 @@ jobs:
           else
             echo "checked=true" >>"$GITHUB_OUTPUT"
           fi
+      # Here because every job waits for this one: a matrix takes a JSON
+      # list, and an expression can't split a string.
+      - id: slow-tests
+        name: The slow tests, as a list
+        env:
+          SLOW_TESTS: ${{ inputs.slow-tests }}
+        run: |
+          set -f
+          for name in $SLOW_TESTS; do
+            if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::slow-tests: not a test's name: $name"
+              exit 1
+            fi
+          done
+          # shellcheck disable=SC2086 # one argument per name
+          echo "json=$(jq -cn '$ARGS.positional' --args $SLOW_TESTS)" >>"$GITHUB_OUTPUT"
 
   fmt:
     needs: changes
@@ -330,7 +374,73 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-      - run: cargo test --workspace --all-features --locked
+      - if: inputs.slow-tests == '' || runner.os != 'Linux'
+        run: cargo test --workspace --all-features --locked
+      # The same but for the slow tests, which have jobs of their own (see
+      # the header): build it all as `cargo test` would, noting which test
+      # binaries are theirs; run every target it tests, each through a
+      # script that passes those binaries by; then the doc tests, if a
+      # library has any (without one, `--doc` is an error).
+      - if: inputs.slow-tests != '' && runner.os == 'Linux'
+        name: cargo test, but for the slow tests
+        shell: bash
+        env:
+          SLOW_TESTS: ${{ inputs.slow-tests }}
+          SLOW_BINARIES: ${{ runner.temp }}/slow-binaries
+        run: |
+          # shellcheck disable=SC2086 # one argument per name
+          cargo test --workspace --all-features --locked --no-run \
+            --message-format json-render-diagnostics \
+            | jq -r '
+                select(.reason == "compiler-artifact" and .target.kind == ["test"])
+                | select(.target.name as $name | $ARGS.positional | index($name))
+                | .executable // empty' --args $SLOW_TESTS >"$SLOW_BINARIES"
+          cat >"$RUNNER_TEMP/but-slow" <<'EOF'
+          #!/usr/bin/env bash
+          if grep -qxF -- "$1" "$SLOW_BINARIES"; then
+            echo "A slow test: it runs in a job of its own"
+            exit 0
+          fi
+          exec "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/but-slow"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          runner=CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host")_RUNNER
+          env "$runner=$RUNNER_TEMP/but-slow" \
+            cargo test --workspace --all-features --locked --tests
+          if cargo metadata --no-deps --format-version 1 --locked \
+            | jq -e 'any(.packages[].targets[]; .doctest)' >/dev/null; then
+            cargo test --workspace --all-features --locked --doc
+          fi
+
+  # Each of the slow tests in a job of its own (see the header).
+  slow-tests:
+    needs: changes
+    if: >-
+      ${{ !inputs.light && needs.changes.outputs.slow-tests != '[]'
+      && needs.changes.outputs.checked != 'false' }}
+    name: test (${{ matrix.test }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ${{ fromJSON(needs.changes.outputs.slow-tests) }}
+    runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - if: inputs.bevy
+        name: Install Bevy's Linux libraries
+        run: |
+          # shellcheck disable=SC2086 # one argument per package
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $BEVY_LINUX_PACKAGES
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - env:
+          TEST: ${{ matrix.test }}
+        run: cargo test --workspace --all-features --locked --test "$TEST"
 
   doc:
     needs: changes
@@ -443,7 +553,7 @@ jobs:
       && (!inputs.light || github.event_name == 'push')
       && (github.event_name != 'push'
       || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
-    needs: [fmt, clippy, test, doc, package, msrv]
+    needs: [fmt, clippy, test, slow-tests, doc, package, msrv]
     name: container (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -603,7 +713,7 @@ jobs:
       ${{ !inputs.light && always()
       || inputs.light && !cancelled() && github.event_name != 'push'
       && (github.head_ref != 'forge/deps' || inputs.no-std) }}
-    needs: [changes, fmt, clippy, test, doc, package, msrv, no-std, container, container-publish]
+    needs: [changes, fmt, clippy, test, slow-tests, doc, package, msrv, no-std, container, container-publish]
     permissions:
       contents: read
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
