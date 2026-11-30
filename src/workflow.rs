@@ -713,6 +713,21 @@ jobs:
         }
     }
 
+    /// The ruleset requires `ci / ok` alone, so a job `ok` doesn't wait for
+    /// could fail and the pull request still merge.
+    #[test]
+    fn ok_waits_for_every_job() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
+        let yaml: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let jobs = yaml["jobs"].as_object().unwrap();
+        let needs = values(&jobs["ok"]["needs"]);
+        let others: Vec<&String> = jobs.keys().filter(|job| *job != "ok").collect();
+        assert!(others.len() > 5);
+        for job in others {
+            assert!(needs.contains(job), "ok doesn't need {job}");
+        }
+    }
+
     #[test]
     fn reads_a_call() {
         let shared = shared();

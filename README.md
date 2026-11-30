@@ -215,7 +215,10 @@ moves along with compatible changes:
   `CLAUDE.md` and `PROJECT.md`, which no check reads, skips the checks, and
   `ci / ok` passes: a backlog edit merges in about a minute. `untested` adds
   paths of the repo's own to that list; anything else, or anything it can't
-  tell, runs everything.
+  tell, runs everything. `slow-tests` names integration tests that take
+  long: on Linux each runs in a job of its own beside the test job, which
+  runs everything else, so a pull request waits for the longest of them
+  rather than their sum (cargo runs test binaries one after another).
 - [`rust-release.yml`](.github/workflows/rust-release.yml): on a `vX.Y.Z`
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and

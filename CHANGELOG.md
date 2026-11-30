@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rust-ci.yml`'s `slow-tests` input names integration tests that take
+  long, as `cargo test --test` names them. On Linux each runs in a job of
+  its own, `test (NAME)`, and the test job runs everything else, so a pull
+  request waits for the longest of them rather than their sum: cargo runs
+  a package's test binaries one after another. macOS, Windows, the MSRV
+  job and `light` run every test in one job, as before.
+
 ## [0.12.0] - 2026-11-29
 
 ### Added
