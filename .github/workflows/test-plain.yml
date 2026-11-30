@@ -1,0 +1,12 @@
+# Temporary: the branch's rust-ci.yml on forge itself, without slow-tests.
+name: Test plain
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/rust-ci.yml
