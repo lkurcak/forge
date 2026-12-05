@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `pr-title.yml` no longer cancels a run when another starts. Editing a
+  pull request just after pushing to it started two runs on one commit,
+  one cancelling the other, and when GitHub counted the cancelled one, the
+  required `pr-title / PR title` check blocked auto-merge until it was run
+  again.
+
 ### Added
 
 - `rust-ci.yml`'s `slow-tests` input names integration tests that take

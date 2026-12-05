@@ -13,9 +13,12 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: pr-title-${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+# No concurrency group: a run that's cancelled can block the merge. Editing
+# a pull request seconds after pushing to it starts two runs on one commit,
+# and the second cancelled the first; when the cancelled run's check suite
+# was GitHub's newer one, the required check read as cancelled, and
+# auto-merge waited until it was run again (lkurcak/t-lang#200, 18
+# minutes). The check takes seconds, and on a private repo it's skipped.
 
 jobs:
   check:
