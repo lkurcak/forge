@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-10
+
+### Added
+
+- `forge land [PR]` lands a pull request: it waits for its checks to
+  start and then to pass, squash merges it (or sees auto-merge do it), and
+  brings the clone it's run from up to date, switching from the PR's
+  branch to the base and deleting the branch. It prints one line once it's
+  merged, and otherwise only the failed or unfinished jobs with their
+  links, exiting with 1. One call does what took a loop of `sleep` and
+  `gh pr checks`, and it gives up after `--timeout` minutes (45). The PR
+  is the current branch's by default, or a number, URL or branch. It
+  needs no manifest, so it works in any repo.
+- `rust-ci.yml`'s `slow-tests` input names integration tests that take
+  long, as `cargo test --test` names them. On Linux each runs in a job of
+  its own, `test (NAME)`, and the test job runs everything else, so a pull
+  request waits for the longest of them rather than their sum: cargo runs
+  a package's test binaries one after another. macOS, Windows, the MSRV
+  job and `light` run every test in one job, as before.
+
 ### Fixed
 
 - `pr-title.yml` no longer cancels a run when another starts. Editing a
@@ -14,15 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one cancelling the other, and when GitHub counted the cancelled one, the
   required `pr-title / PR title` check blocked auto-merge until it was run
   again.
-
-### Added
-
-- `rust-ci.yml`'s `slow-tests` input names integration tests that take
-  long, as `cargo test --test` names them. On Linux each runs in a job of
-  its own, `test (NAME)`, and the test job runs everything else, so a pull
-  request waits for the longest of them rather than their sum: cargo runs
-  a package's test binaries one after another. macOS, Windows, the MSRV
-  job and `light` run every test in one job, as before.
 
 ## [0.12.0] - 2026-11-29
 
@@ -272,7 +283,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/lkurcak/forge/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/lkurcak/forge/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/lkurcak/forge/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/lkurcak/forge/compare/v0.10.0...v0.11.0

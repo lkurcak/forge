@@ -3,10 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn today() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    i64::try_from(secs / 86_400).unwrap_or_default()
+    now() / 86_400
 }
 
 /// The date of a timestamp like GitHub's `2026-10-24T03:54:25Z`.
@@ -25,6 +22,28 @@ pub fn parse(timestamp: &str) -> Option<i64> {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
+}
+
+/// Seconds since 1970-01-01, by the clock.
+pub fn now() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    i64::try_from(secs).unwrap_or_default()
+}
+
+/// A timestamp like GitHub's `2026-10-24T03:54:25Z` in seconds since
+/// 1970-01-01.
+pub fn seconds(timestamp: &str) -> Option<i64> {
+    let days = parse(timestamp)?;
+    let time = timestamp.get(11..19)?;
+    let mut parts = time.split(':').map(str::parse::<i64>);
+    let (h, m, s) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
 }
 
 /// `YYYY-MM-DD`, the inverse of [`parse`].
@@ -54,5 +73,15 @@ mod tests {
             assert_eq!(parse(&format(days)), Some(days));
         }
         assert_eq!(parse("garbage"), None);
+    }
+
+    #[test]
+    fn timestamps_in_seconds() {
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            seconds("2026-10-24T03:54:25Z"),
+            Some(20_750 * 86_400 + 3 * 3600 + 54 * 60 + 25)
+        );
+        assert_eq!(seconds("2026-10-24"), None);
     }
 }
