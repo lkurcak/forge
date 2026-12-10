@@ -53,12 +53,22 @@ forge bump [--dry-run] [REPO…]  # open PRs moving [pins] to the latest release
 forge deps [--dry-run] [REPO…]  # a PR per Rust repo updating Cargo.lock, tested here first
 forge leaks [--public] [--full] [REPO…]  # secrets committed to private repos
 forge web [REPO…]           # deployed sites' icons, app manifest and health check
+forge land [PR]             # wait for a PR's checks, merge it, pull its base
 forge init [--owner NAME]   # write a starter manifest
 ```
 
 `forge stale` covers every repo the owner has, managed or not, leaving out
 issues with a label in `[stale] ignore_labels` (a backlog of feature ideas,
 say). It only lists them.
+
+`forge land` needs no manifest: run it in a clone, and it lands the current
+branch's PR (or the one named by number, URL or branch). It waits for the
+PR's checks to start and then to pass, squash merges it, or sees auto-merge
+do it, and brings the clone up to date: from the PR's branch it switches to
+the base, pulls it and deletes the branch. It prints one line once the PR is
+merged; otherwise the failed jobs, or after `--timeout` minutes (45) the
+unfinished ones, each with its link, and exits with 1. The checks are the
+head commit's workflow runs and commit statuses.
 
 ## Manifest
 

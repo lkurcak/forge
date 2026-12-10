@@ -6,6 +6,7 @@ mod diff;
 mod docker;
 mod gh;
 mod init;
+mod land;
 mod leaks;
 mod manifest;
 mod pins;
@@ -126,6 +127,21 @@ enum Command {
         /// Repositories whose sites to check (default: every one with a url).
         repos: Vec<String>,
     },
+    /// Wait for a pull request's checks, merge it, and pull its base branch.
+    ///
+    /// Waits for the checks to start and then to pass, squash merges the
+    /// PR (or sees auto-merge do it), and brings the clone it's run from up
+    /// to date: from the PR's branch it switches to the base and deletes
+    /// the branch. Prints one line when it's merged; otherwise the failed
+    /// (or unfinished) jobs with their links, and exits with 1. Needs no
+    /// manifest.
+    Land {
+        /// The PR: its number, URL or branch [default: the current branch's]
+        pr: Option<String>,
+        /// Minutes to wait for the checks before giving up.
+        #[arg(long, default_value_t = 45)]
+        timeout: i64,
+    },
     /// List open issues and PRs in any owned repo that have gone quiet.
     Stale {
         /// Days without activity before one counts as quiet.
@@ -149,6 +165,10 @@ fn run() -> Result<ExitCode> {
     if let Command::Init { owner } = cli.command {
         let path = cli.manifest.unwrap_or_else(|| PathBuf::from(MANIFEST));
         return init::run(&path, owner).map(|()| ExitCode::SUCCESS);
+    }
+
+    if let Command::Land { pr, timeout } = &cli.command {
+        return land::run(pr.as_deref(), *timeout);
     }
 
     let path = find_manifest(cli.manifest)?;
@@ -196,7 +216,9 @@ fn run() -> Result<ExitCode> {
             &manifest.leaks.ignore,
             &forge_cache()?,
         ),
-        Command::Init { .. } => unreachable!("handled before loading a manifest"),
+        Command::Init { .. } | Command::Land { .. } => {
+            unreachable!("handled before loading a manifest")
+        }
         Command::Web { .. } => unreachable!("handled before reading GitHub"),
     }
 }
