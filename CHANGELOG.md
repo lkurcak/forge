@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rust-ci.yml`'s `macos-slow-tests` input does on macOS what
+  `slow-tests` does on Linux: each integration test it names runs in a
+  macOS job of its own, `test (NAME, macos-latest)`, and macOS's test job
+  runs everything else. For a test that's long on macOS too, as t-lang's
+  `compiled` is (its C compiler is clang there): 5 to 6 minutes of the
+  macOS job's 14 on a slow runner, the longest job of its pull requests.
+  GitHub runs five macOS jobs at once, so a few at most.
+
 ## [0.13.0] - 2026-12-10
 
 ### Added
