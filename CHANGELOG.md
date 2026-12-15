@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rust-ci.yml`'s `slow-unit-tests` input does for a library's unit
+  tests what `slow-tests` does for integration tests: each filter it
+  names, as `cargo test --lib -- NAME` takes it, runs in a Linux job of
+  its own, `test (NAME)`, and the test job starts the library's test
+  binary with `--skip NAME`, so each test runs in one job or the other.
+  For a test that sees what the library doesn't export, so can't move to
+  `tests/`: three of t-lang's took 6 to 8 minutes of Ubuntu's test job,
+  the longest of its pull requests.
+
 - `rust-ci.yml`'s `macos-slow-tests` input does on macOS what
   `slow-tests` does on Linux: each integration test it names runs in a
   macOS job of its own, `test (NAME, macos-latest)`, and macOS's test job
