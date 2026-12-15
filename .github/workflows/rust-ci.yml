@@ -36,11 +36,19 @@ name: Rust CI
 # the Linux test job builds them all, then has cargo start each test binary
 # through a script (its `runner` setting) that passes the slow ones by, so
 # nothing else is left out, whatever the targets. The doc tests run after,
-# without it: rustdoc runs them all in one process under a runner. macOS and
-# Windows run every test in one job, as before: a test that takes long is
-# mostly the same on every platform, which the repo can say
-# (`#[cfg_attr(not(target_os = "linux"), ignore)]`), and GitHub runs at most
-# five macOS jobs at once. So do the MSRV job and light's one job.
+# without it: rustdoc runs them all in one process under a runner. A test
+# that takes long is mostly the same on every platform, which the repo can
+# say (`#[cfg_attr(not(target_os = "linux"), ignore)]`), so macOS and Windows
+# run every test in one job. One that isn't, and is long on macOS too, can
+# have a macOS job of its own, `test (NAME, macos-latest)`, the same way:
+#
+#   with:
+#     slow-tests: generated golden compiled
+#     macos-slow-tests: compiled
+#
+# A few at most: GitHub runs five macOS jobs at once, each repo's alike, and
+# each builds the tests. Windows, the MSRV job and light's one job run every
+# test in one job.
 #
 # A repo shipping a container image lets the call publish packages:
 #
@@ -210,6 +218,14 @@ on:
           the header.
         type: string
         default: ""
+      macos-slow-tests:
+        description: >-
+          The same on macOS: integration tests that take long there, each
+          run in a macOS job of its own, while macOS's test job runs
+          everything else. Not with light or container, which test on
+          Linux alone. See the header.
+        type: string
+        default: ""
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -300,21 +316,42 @@ jobs:
             echo "checked=true" >>"$GITHUB_OUTPUT"
           fi
       # Here because every job waits for this one: a matrix takes a JSON
-      # list, and an expression can't split a string.
+      # list, and an expression can't split a string. A job each, Linux's
+      # then macOS's: the test, the job's name and its runner. A container
+      # tests on Linux alone, so it has no macOS test job to take them from.
       - id: slow-tests
         name: The slow tests, as a list
         env:
           SLOW_TESTS: ${{ inputs.slow-tests }}
+          MACOS_SLOW_TESTS: ${{ !inputs.container && inputs.macos-slow-tests || '' }}
+          LINUX: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
         run: |
           set -f
-          for name in $SLOW_TESTS; do
-            if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
-              echo "::error::slow-tests: not a test's name: $name"
-              exit 1
-            fi
-          done
+          names() {
+            local input=$1 name
+            shift
+            for name in "$@"; do
+              if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                echo "::error::$input: not a test's name: $name"
+                exit 1
+              fi
+            done
+          }
+          jobs() {
+            local os=$1 suffix=$2
+            shift 2
+            jq -cn --arg os "$os" --arg suffix "$suffix" \
+              '$ARGS.positional | map({test: ., name: (. + $suffix), os: $os})' --args "$@"
+          }
           # shellcheck disable=SC2086 # one argument per name
-          echo "json=$(jq -cn '$ARGS.positional' --args $SLOW_TESTS)" >>"$GITHUB_OUTPUT"
+          names slow-tests $SLOW_TESTS
+          # shellcheck disable=SC2086 # one argument per name
+          names macos-slow-tests $MACOS_SLOW_TESTS
+          # shellcheck disable=SC2086 # one argument per name
+          linux=$(jobs "$LINUX" "" $SLOW_TESTS)
+          # shellcheck disable=SC2086 # one argument per name
+          macos=$(jobs macos-latest ", macos-latest" $MACOS_SLOW_TESTS)
+          echo "json=$(jq -cn --argjson linux "$linux" --argjson macos "$macos" '$linux + $macos')" >>"$GITHUB_OUTPUT"
 
   fmt:
     needs: changes
@@ -374,18 +411,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-      - if: inputs.slow-tests == '' || runner.os != 'Linux'
+      - if: >-
+          runner.os == 'Linux' && inputs.slow-tests == ''
+          || runner.os == 'macOS' && inputs.macos-slow-tests == ''
+          || runner.os == 'Windows'
         run: cargo test --workspace --all-features --locked
-      # The same but for the slow tests, which have jobs of their own (see
-      # the header): build it all as `cargo test` would, noting which test
-      # binaries are theirs; run every target it tests, each through a
-      # script that passes those binaries by; then the doc tests, if a
-      # library has any (without one, `--doc` is an error).
-      - if: inputs.slow-tests != '' && runner.os == 'Linux'
+      # The same but for this platform's slow tests, which have jobs of their
+      # own (see the header): build it all as `cargo test` would, noting
+      # which test binaries are theirs; run every target it tests, each
+      # through a script that passes those binaries by; then the doc tests,
+      # if a library has any (without one, `--doc` is an error).
+      - if: >-
+          runner.os == 'Linux' && inputs.slow-tests != ''
+          || runner.os == 'macOS' && inputs.macos-slow-tests != ''
         name: cargo test, but for the slow tests
         shell: bash
         env:
-          SLOW_TESTS: ${{ inputs.slow-tests }}
+          SLOW_TESTS: ${{ runner.os == 'Linux' && inputs.slow-tests || inputs.macos-slow-tests }}
           SLOW_BINARIES: ${{ runner.temp }}/slow-binaries
         run: |
           # shellcheck disable=SC2086 # one argument per name
@@ -413,24 +455,25 @@ jobs:
             cargo test --workspace --all-features --locked --doc
           fi
 
-  # Each of the slow tests in a job of its own (see the header).
+  # Each of the slow tests in a job of its own, on its platform (see the
+  # header).
   slow-tests:
     needs: changes
     if: >-
       ${{ !inputs.light && needs.changes.outputs.slow-tests != '[]'
       && needs.changes.outputs.checked != 'false' }}
-    name: test (${{ matrix.test }})
+    name: test (${{ matrix.name }})
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        test: ${{ fromJSON(needs.changes.outputs.slow-tests) }}
-    runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
+        include: ${{ fromJSON(needs.changes.outputs.slow-tests) }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - if: inputs.bevy
+      - if: inputs.bevy && runner.os == 'Linux'
         name: Install Bevy's Linux libraries
         run: |
           # shellcheck disable=SC2086 # one argument per package
