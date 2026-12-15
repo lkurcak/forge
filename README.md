@@ -230,7 +230,10 @@ moves along with compatible changes:
   runs everything else, so a pull request waits for the longest of them
   rather than their sum (cargo runs test binaries one after another).
   `macos-slow-tests` does the same on macOS, for a test that's long there
-  too.
+  too. `slow-unit-tests` gives a Linux job of its own to a library's unit
+  test that takes long, one that sees what the library doesn't export, by a
+  filter as `cargo test --lib -- NAME` takes it: the test job passes the
+  tests it matches by, with `--skip NAME`.
 - [`rust-release.yml`](.github/workflows/rust-release.yml): on a `vX.Y.Z`
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and
