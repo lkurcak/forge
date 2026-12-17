@@ -132,9 +132,10 @@ enum Command {
     /// Waits for the checks to start and then to pass, squash merges the
     /// PR (or sees auto-merge do it), and brings the clone it's run from up
     /// to date: from the PR's branch it switches to the base and deletes
-    /// the branch. Prints one line when it's merged; otherwise the failed
-    /// (or unfinished) jobs with their links, and exits with 1. Needs no
-    /// manifest.
+    /// the branch (in a worktree whose base another worktree has checked
+    /// out, it pulls the base there and detaches at it). Prints one line
+    /// when it's merged; otherwise the failed (or unfinished) jobs with
+    /// their links, and exits with 1. Needs no manifest.
     Land {
         /// The PR: its number, URL or branch [default: the current branch's]
         pr: Option<String>,

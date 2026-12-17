@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
 ### Added
 
 - `rust-ci.yml`'s `macos` input, `always` by default: with `releases`, a
@@ -35,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `compiled` is (its C compiler is clang there): 5 to 6 minutes of the
   macOS job's 14 on a slow runner, the longest job of its pull requests.
   GitHub runs five macOS jobs at once, so a few at most.
+
+### Fixed
+
+- `forge land` in a worktree whose base branch another worktree of the
+  clone has checked out, as a session's worktree has the clone's `main`:
+  it merged, and then couldn't switch to the base or fetch into it. It
+  now fast-forwards the base where it's checked out and, from the PR's
+  branch, detaches the worktree at it and deletes the branch.
 
 ## [0.13.0] - 2026-12-10
 
@@ -312,7 +322,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/lkurcak/forge/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/lkurcak/forge/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/lkurcak/forge/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/lkurcak/forge/compare/v0.11.0...v0.11.1

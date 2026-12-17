@@ -503,41 +503,86 @@ fn checks(runs: Vec<Run>, statuses: Vec<Status>, now: i64, appear_by: i64) -> Ch
 /// branch to its base, deleting the branch, or pulls the base. Says what it
 /// did.
 fn pull(gh: &Gh, merged: &Merged) -> Result<String> {
-    let base = &merged.base;
     gh.git(Path::new("."), &["fetch", "--prune", "origin"])?;
+    settle(Path::new("."), merged)
+}
+
+/// `pull`'s work in the clone, once it has fetched: in `dir`, a clone or
+/// a worktree of one.
+fn settle(dir: &Path, merged: &Merged) -> Result<String> {
+    let base = &merged.base;
     let upstream = format!("origin/{base}");
-    let current = git(&["branch", "--show-current"])?;
+    let current = git_in(dir, &["branch", "--show-current"])?;
+    // A base checked out in another worktree of the clone can't be switched
+    // to here or fetched into: it's pulled where it is.
+    let elsewhere = if current == *base {
+        None
+    } else {
+        checked_out(&git_in(dir, &["worktree", "list", "--porcelain"])?, base)
+    };
+    let pull_elsewhere = |there: &str| -> Result<()> {
+        git_in(Path::new(there), &["merge", "--ff-only", &upstream])?;
+        Ok(())
+    };
     let mut done = if current == merged.head {
-        git(&["switch", base])?;
-        git(&["merge", "--ff-only", &upstream])?;
-        let tip = git(&["rev-parse", &format!("refs/heads/{}", merged.head)])?;
-        if tip == merged.head_sha {
-            git(&["branch", "-D", &merged.head])?;
-            format!("switched to {base} and pulled it")
+        let mut done = if let Some(there) = &elsewhere {
+            pull_elsewhere(there)?;
+            git_in(dir, &["switch", "--detach", &upstream])?;
+            format!("pulled {base} in {there}, and detached this worktree at it")
         } else {
-            format!(
-                "switched to {base} and pulled it, keeping {}: it has commits the PR doesn't",
+            git_in(dir, &["switch", base])?;
+            git_in(dir, &["merge", "--ff-only", &upstream])?;
+            format!("switched to {base} and pulled it")
+        };
+        let tip = git_in(dir, &["rev-parse", &format!("refs/heads/{}", merged.head)])?;
+        if tip == merged.head_sha {
+            git_in(dir, &["branch", "-D", &merged.head])?;
+        } else {
+            write!(
+                done,
+                ", keeping {}: it has commits the PR doesn't",
                 merged.head
-            )
+            )?;
         }
+        done
     } else if current == *base {
-        git(&["merge", "--ff-only", &upstream])?;
+        git_in(dir, &["merge", "--ff-only", &upstream])?;
         format!("pulled {base}")
+    } else if let Some(there) = &elsewhere {
+        pull_elsewhere(there)?;
+        format!("pulled {base} in {there}, staying on {current}")
     } else {
         // Moves the base forward without touching the work in progress.
-        git(&["fetch", ".", &format!("{upstream}:{base}")])?;
+        git_in(dir, &["fetch", ".", &format!("{upstream}:{base}")])?;
         format!("updated {base}, staying on {current}")
     };
-    let at = git(&["rev-parse", "--short", base])?;
+    let at = git_in(dir, &["rev-parse", "--short", base])?;
     write!(done, ", at {at}")?;
     Ok(done)
+}
+
+/// The worktree `branch` is checked out in, from what
+/// `git worktree list --porcelain` says of the clone's worktrees.
+fn checked_out(list: &str, branch: &str) -> Option<String> {
+    let checkout = format!("branch refs/heads/{branch}");
+    list.split("\n\n").find_map(|entry| {
+        let mut lines = entry.lines();
+        let path = lines.next()?.strip_prefix("worktree ")?;
+        lines.any(|line| line == checkout).then(|| path.to_owned())
+    })
 }
 
 /// Runs git in the current directory, as its user; gives its output,
 /// trimmed.
 fn git(args: &[&str]) -> Result<String> {
+    git_in(Path::new("."), args)
+}
+
+/// Runs git in `dir`, as its user; gives its output, trimmed.
+fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .args(args)
+        .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .context("running git")?;
@@ -692,5 +737,169 @@ mod tests {
             checks(list, vec![status], CREATED + 600, 0),
             Checks::Waiting(_)
         ));
+    }
+
+    #[test]
+    fn finds_where_a_branch_is_checked_out() {
+        let list = "worktree /repos/auburn\nHEAD 1111\nbranch refs/heads/main\n\n\
+                    worktree /repos/auburn/.claude/worktrees/x\nHEAD 2222\ndetached\n\n\
+                    worktree /repos/auburn/.claude/worktrees/y\nHEAD 3333\nbranch refs/heads/main-fix";
+        assert_eq!(checked_out(list, "main").as_deref(), Some("/repos/auburn"));
+        let y = checked_out(list, "main-fix");
+        assert_eq!(y.as_deref(), Some("/repos/auburn/.claude/worktrees/y"));
+        assert_eq!(checked_out(list, "fix"), None);
+    }
+
+    /// Runs git in `dir` for a test's setup, away from the user's config.
+    fn setup_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "forge")
+            .env("GIT_AUTHOR_EMAIL", "forge@example.com")
+            .env("GIT_COMMITTER_NAME", "forge")
+            .env("GIT_COMMITTER_EMAIL", "forge@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A clone on main, with a worktree on the PR's branch `fix` and one on
+    /// `next`, once the PR has been squash merged and fetched.
+    struct Landed {
+        root: std::path::PathBuf,
+        clone: std::path::PathBuf,
+        merged: Merged,
+    }
+
+    impl Landed {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("forge-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
+            let commit = |dir: &Path, file: &str| {
+                std::fs::write(dir.join(file), file).unwrap();
+                setup_git(dir, &["add", file]);
+                setup_git(dir, &["commit", "-q", "-m", file]);
+            };
+            setup_git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+            setup_git(&root, &["clone", "-q", &path("origin.git"), "clone"]);
+            let clone = root.join("clone");
+            commit(&clone, "one");
+            setup_git(&clone, &["push", "-q", "origin", "main"]);
+            setup_git(
+                &clone,
+                &["worktree", "add", "-q", "-b", "fix", &path("fix")],
+            );
+            setup_git(
+                &clone,
+                &["worktree", "add", "-q", "-b", "next", &path("next")],
+            );
+            let fix = root.join("fix");
+            commit(&fix, "two");
+            setup_git(&fix, &["push", "-q", "origin", "fix"]);
+            // GitHub's squash merge, from a clone of its own.
+            setup_git(&root, &["clone", "-q", &path("origin.git"), "github"]);
+            let github = root.join("github");
+            setup_git(&github, &["merge", "-q", "--squash", "origin/fix"]);
+            setup_git(&github, &["commit", "-q", "-m", "fix (#1)"]);
+            setup_git(&github, &["push", "-q", "origin", "main"]);
+            setup_git(&clone, &["fetch", "-q", "--prune", "origin"]);
+            let merged = Merged {
+                sha: setup_git(&github, &["rev-parse", "HEAD"]),
+                base: "main".to_owned(),
+                head: "fix".to_owned(),
+                head_sha: setup_git(&fix, &["rev-parse", "HEAD"]),
+            };
+            Self {
+                root,
+                clone,
+                merged,
+            }
+        }
+
+        fn rev(&self, worktree: &str, rev: &str) -> Option<String> {
+            git_in(
+                &self.root.join(worktree),
+                &["rev-parse", "--verify", "-q", rev],
+            )
+            .ok()
+        }
+    }
+
+    impl Drop for Landed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn lands_in_a_worktree_whose_base_the_clone_has_checked_out() {
+        let landed = Landed::new("land-worktree");
+        let done = settle(&landed.root.join("fix"), &landed.merged).unwrap();
+        assert!(done.starts_with("pulled main in "), "{done}");
+        assert!(done.contains("detached this worktree at it"), "{done}");
+        let merge = Some(landed.merged.sha.clone());
+        assert_eq!(landed.rev("clone", "refs/heads/main"), merge);
+        assert_eq!(
+            git_in(&landed.clone, &["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+        assert_eq!(landed.rev("fix", "HEAD"), merge);
+        assert_eq!(
+            git_in(&landed.root.join("fix"), &["branch", "--show-current"]).unwrap(),
+            ""
+        );
+        assert_eq!(
+            landed.rev("clone", "refs/heads/fix"),
+            None,
+            "fix is deleted"
+        );
+    }
+
+    #[test]
+    fn pulls_a_base_checked_out_elsewhere_from_another_branch() {
+        let landed = Landed::new("land-elsewhere");
+        let done = settle(&landed.root.join("next"), &landed.merged).unwrap();
+        assert!(done.starts_with("pulled main in "), "{done}");
+        assert!(done.contains("staying on next"), "{done}");
+        assert_eq!(
+            landed.rev("clone", "refs/heads/main"),
+            Some(landed.merged.sha.clone())
+        );
+        assert_eq!(
+            git_in(&landed.root.join("next"), &["branch", "--show-current"]).unwrap(),
+            "next"
+        );
+    }
+
+    #[test]
+    fn lands_in_the_clone_itself() {
+        let landed = Landed::new("land-clone");
+        setup_git(&landed.root.join("fix"), &["switch", "-q", "--detach"]);
+        setup_git(&landed.clone, &["switch", "-q", "fix"]);
+        let done = settle(&landed.clone, &landed.merged).unwrap();
+        assert!(
+            done.starts_with("switched to main and pulled it, at "),
+            "{done}"
+        );
+        assert_eq!(landed.rev("clone", "HEAD"), Some(landed.merged.sha.clone()));
+        assert_eq!(
+            landed.rev("clone", "refs/heads/fix"),
+            None,
+            "fix is deleted"
+        );
     }
 }
