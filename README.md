@@ -65,10 +65,11 @@ say). It only lists them.
 branch's PR (or the one named by number, URL or branch). It waits for the
 PR's checks to start and then to pass, squash merges it, or sees auto-merge
 do it, and brings the clone up to date: from the PR's branch it switches to
-the base, pulls it and deletes the branch. It prints one line once the PR is
-merged; otherwise the failed jobs, or after `--timeout` minutes (45) the
-unfinished ones, each with its link, and exits with 1. The checks are the
-head commit's workflow runs and commit statuses.
+the base, pulls it and deletes the branch. In a worktree whose base another
+worktree has checked out, it pulls the base there and detaches at it. It
+prints one line once the PR is merged; otherwise the failed jobs, or after
+`--timeout` minutes (45) the unfinished ones, each with its link, and exits
+with 1. The checks are the head commit's workflow runs and commit statuses.
 
 ## Manifest
 
