@@ -233,7 +233,10 @@ moves along with compatible changes:
   too. `slow-unit-tests` gives a Linux job of its own to a library's unit
   test that takes long, one that sees what the library doesn't export, by a
   filter as `cargo test --lib -- NAME` takes it: the test job passes the
-  tests it matches by, with `--skip NAME`.
+  tests it matches by, with `--skip NAME`. `macos: releases` keeps macOS's
+  runners, GitHub's scarcest, to the pull requests that change the version
+  `rust-release.yml` releases; every push to the default branch tests macOS
+  as before, and the next push doesn't cancel its run.
 - [`rust-release.yml`](.github/workflows/rust-release.yml): on a `vX.Y.Z`
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rust-ci.yml`'s `macos` input, `always` by default: with `releases`, a
+  pull request tests macOS only if it changes the version
+  `rust-release.yml` releases (the first published crate's), as
+  `cargo metadata` reads it before the pull request and after. Pushes,
+  scheduled and manual runs test macOS as before, and a push's run is no
+  longer cancelled by the next push's, so each commit on the default
+  branch has macOS's tests. For t-lang, whose pull requests waited up to
+  25 minutes for macOS's runners from 15 Dec, GitHub being short of them,
+  where their longest other job took about 7.
+
 - `rust-ci.yml`'s `slow-unit-tests` input does for a library's unit
   tests what `slow-tests` does for integration tests: each filter it
   names, as `cargo test --lib -- NAME` takes it, runs in a Linux job of
