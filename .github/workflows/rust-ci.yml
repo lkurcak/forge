@@ -50,6 +50,21 @@ name: Rust CI
 # each builds the tests. Windows, the MSRV job and light's one job run every
 # test in one job.
 #
+# macOS's runners are GitHub's scarcest, and a repo whose pull requests
+# shouldn't wait for them can test macOS on those that release alone:
+#
+#   with:
+#     macos: releases
+#
+# A pull request then runs macOS's jobs only if it changes the version
+# rust-release.yml releases, the first published crate's (the first crate's,
+# if none is published), as `cargo metadata` reads it before the pull request
+# and after; one that changes no Cargo.toml doesn't, and one it can't tell
+# does. Pushes, the weekly run and manual runs test macOS as before, so a
+# problem on macOS alone shows on the default branch, or holds up the next
+# release: there a push's run isn't cancelled by the next push's, but runs to
+# its end beside it.
+#
 # A library's own test, among its unit tests, that takes long can have a
 # Linux job of its own too, `test (NAME)`: one that sees what the library
 # doesn't export, so it can't be an integration test. NAME is a filter, as
@@ -247,9 +262,25 @@ on:
           Linux alone. See the header.
         type: string
         default: ""
+      macos:
+        description: >-
+          Which runs test macOS: `always`, or `releases`, for a repo whose
+          pull requests shouldn't wait for macOS's runners: a pull request
+          tests it only if it changes the version rust-release.yml releases,
+          and pushes, scheduled and manual runs as before, a push's run not
+          cancelled by the next push's. Light and container test on Linux
+          alone either way. See the header.
+        type: string
+        default: always
 
+# With `macos: releases`, each push's run has a group of its own, so the next
+# push doesn't cancel it (see the header). Not with a container, whose push
+# runs publish `latest`: an older one finishing last would publish it.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.macos == 'releases'
+    && !inputs.container && github.event_name == 'push'
+    && format('-{0}', github.sha) || '' }}
   cancel-in-progress: true
 
 env:
@@ -273,6 +304,7 @@ jobs:
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     outputs:
       checked: ${{ steps.changes.outputs.checked }}
+      macos: ${{ steps.macos.outputs.macos }}
       slow-tests: ${{ steps.slow-tests.outputs.json }}
     steps:
       - uses: actions/checkout@v7
@@ -336,17 +368,77 @@ jobs:
           else
             echo "checked=true" >>"$GITHUB_OUTPUT"
           fi
+      # Whether this run tests macOS (see the header).
+      - id: macos
+        name: Does it test macOS?
+        env:
+          MACOS: ${{ inputs.macos }}
+          CONTAINER: ${{ inputs.container }}
+        run: |
+          # Prints macos=false with a container, which tests on Linux alone,
+          # and with `macos: releases` on a pull request that leaves the
+          # version as it was; macos=true otherwise, and when it can't tell.
+          # The version is rust-release.yml's: the first published crate's,
+          # or the first crate's if none is published.
+          set -uo pipefail
+          version() {
+            RUSTUP_TOOLCHAIN=stable cargo metadata --no-deps --format-version 1 \
+              --manifest-path "$1/Cargo.toml" \
+              | jq -er '.packages as $all
+                  | [$all[] | select(.publish != [])] | if length > 0 then . else $all end
+                  | .[0].version'
+          }
+          # Succeeds if the pull request changes the version, or it can't
+          # tell.
+          unsure() {
+            echo "Can't tell whether it changes the version"
+          }
+          releases() {
+            local manifests before after
+            manifests=$(git diff --no-renames --name-only HEAD^1 HEAD -- Cargo.toml '*/Cargo.toml') \
+              || { unsure; return 0; }
+            if [[ -z "$manifests" ]]; then
+              echo "It changes no Cargo.toml"
+              return 1
+            fi
+            git worktree add -q --detach "$RUNNER_TEMP/before" HEAD^1 || { unsure; return 0; }
+            before=$(version "$RUNNER_TEMP/before") || { unsure; return 0; }
+            after=$(version .) || { unsure; return 0; }
+            echo "Its version: $before before, $after after"
+            [[ "$before" != "$after" ]]
+          }
+          case "$MACOS" in
+            always | releases) ;;
+            *)
+              echo "::error::macos: always or releases, not $MACOS"
+              exit 1
+              ;;
+          esac
+          if [[ "$CONTAINER" == true ]]; then
+            echo "A container tests on Linux alone"
+            macos=false
+          elif [[ "$MACOS" == always || "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            macos=true
+          elif releases; then
+            echo "So it tests macOS"
+            macos=true
+          else
+            echo "So it leaves macOS to the push that lands it"
+            macos=false
+          fi
+          echo "macos=$macos" >>"$GITHUB_OUTPUT"
       # Here because every job waits for this one: a matrix takes a JSON
       # list, and an expression can't split a string. A job each, Linux's
       # test binaries, then Linux's unit tests, then macOS's: the test, the
-      # job's name, its runner and whether it's a unit test. A container
-      # tests on Linux alone, so it has no macOS test job to take them from.
+      # job's name, its runner and whether it's a unit test. A run that
+      # doesn't test macOS has no macOS test job to take them from.
       - id: slow-tests
         name: The slow tests, as a list
         env:
           SLOW_TESTS: ${{ inputs.slow-tests }}
           SLOW_UNIT_TESTS: ${{ inputs.slow-unit-tests }}
-          MACOS_SLOW_TESTS: ${{ !inputs.container && inputs.macos-slow-tests || '' }}
+          MACOS_SLOW_TESTS: >-
+            ${{ steps.macos.outputs.macos == 'true' && inputs.macos-slow-tests || '' }}
           LINUX: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
         run: |
           set -f
@@ -428,7 +520,8 @@ jobs:
       matrix:
         os: >-
           ${{ fromJSON(format(inputs.container && '["{0}"]'
-          || '["{0}", "macos-latest", "windows-latest"]',
+          || needs.changes.outputs.macos == 'true' && '["{0}", "macos-latest", "windows-latest"]'
+          || '["{0}", "windows-latest"]',
           vars.FORGE_RUNNER || 'ubuntu-latest')) }}
     runs-on: ${{ matrix.os }}
     steps:
