@@ -66,6 +66,26 @@ name: Rust CI
 # release: there a push's run isn't cancelled by the next push's, but runs to
 # its end beside it.
 #
+# A slow test that makes what it could take from its last run instead, as
+# t-lang's `compiled` has the C compiler make a program of each of its test
+# programs' C, most of it the same as the run before, can keep it between
+# runs:
+#
+#   with:
+#     slow-tests: compiled
+#     test-cache: true
+#
+# Each job of a slow test then has a directory, which FORGE_TEST_CACHE
+# names, starting as the last run of the job on the branch, or else on the
+# default branch, left it, on the same image of the runner (a new image
+# starts it empty). A push's, scheduled or manual run keeps what the tests
+# touched in it, a file whose time changed, and saves that for the runs
+# after it if they made anything new; a pull request's saves nothing, so it
+# starts from the default branch's, whatever its own last run made, and
+# doesn't wait for a save.
+# What a test keeps it names by all that it depends on, its inputs and the
+# tools' versions, as nothing else tells an old file from a new one.
+#
 # A library's own test, among its unit tests, that takes long can have a
 # Linux job of its own too, `test (NAME)`: one that sees what the library
 # doesn't export, so it can't be an integration test. NAME is a filter, as
@@ -263,6 +283,14 @@ on:
           Linux alone. See the header.
         type: string
         default: ""
+      test-cache:
+        description: >-
+          Give each job of a slow test a directory, named by FORGE_TEST_CACHE,
+          that starts as the default branch's last run of the job left it,
+          and that a run other than a pull request's saves with what the
+          tests touched in it. Not with light. See the header.
+        type: boolean
+        default: false
       macos:
         description: >-
           Which runs test macOS: `always`, or `releases`, for a repo whose
@@ -625,6 +653,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
+      # What the tests keep from one run to the next (see the header): one
+      # directory for each job, platform and image of the runner, the
+      # newest a run on the default branch saved.
+      - if: inputs.test-cache
+        id: test-cache
+        name: Where the tests keep what they made
+        env:
+          JOB: ${{ matrix.os }}-${{ matrix.test }}
+        run: |
+          echo "FORGE_TEST_CACHE=$RUNNER_TEMP/test-cache" >>"$GITHUB_ENV"
+          echo "key=forge-test-cache-$JOB-${ImageOS:-}-${ImageVersion:-}" >>"$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/test-cache"
+      - if: inputs.test-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/test-cache
+          key: ${{ steps.test-cache.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.test-cache.outputs.key }}-
+      - if: inputs.test-cache
+        name: What the tests start with
+        run: |
+          touch "$RUNNER_TEMP/test-cache-start"
+          find "$FORGE_TEST_CACHE" -type f | sort >"$RUNNER_TEMP/test-cache-restored"
       - env:
           TEST: ${{ matrix.test }}
           UNIT: ${{ matrix.unit }}
@@ -634,6 +685,24 @@ jobs:
           else
             cargo test --workspace --all-features --locked --test "$TEST"
           fi
+      # Only what the tests touched, after they passed, and only if they
+      # made something new: else what this run started from still holds all
+      # they used, and the run after it starts from that.
+      - if: inputs.test-cache && github.event_name != 'pull_request'
+        id: test-cache-used
+        name: What the tests used
+        run: |
+          find "$FORGE_TEST_CACHE" -type f ! -newer "$RUNNER_TEMP/test-cache-start" -delete
+          new=$(find "$FORGE_TEST_CACHE" -type f | sort | comm -13 "$RUNNER_TEMP/test-cache-restored" -)
+          echo "New: $(grep -c . <<<"$new")"
+          if [[ -n "$new" ]]; then
+            echo "save=true" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.test-cache-used.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/test-cache
+          key: ${{ steps.test-cache.outputs.key }}-${{ github.run_id }}
 
   doc:
     needs: changes

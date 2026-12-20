@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rust-ci.yml`'s `test-cache` input: each job of a slow test gets a
+  directory, which `FORGE_TEST_CACHE` names, that starts as the default
+  branch's last run of the job left it, on the same image of the runner,
+  and that a run other than a pull request's saves with what the tests
+  touched in it. For t-lang's `compiled`, which has the C compiler make a program
+  of each of about 1,400 programs' C, most of it the same as the run
+  before: the C compiler was half of its time.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added
