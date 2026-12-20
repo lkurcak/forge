@@ -98,6 +98,21 @@ name: Rust CI
 #     slow-tests: generated golden
 #     slow-unit-tests: checks_every_program
 #
+# A library's unit tests are the library compiled again, with `cfg(test)`,
+# beside the library itself, which the binaries and integration tests link:
+# for a big crate, a second build in each test job. A repo whose unit tests
+# are the same on every platform can run them on Linux alone, in a job of
+# their own, `test (unit)`, so that no test job builds them:
+#
+#   with:
+#     unit-tests: linux
+#
+# Each test job then builds and runs the binaries' tests, the integration
+# tests and the doc tests, but not the examples, which clippy still checks;
+# `test (unit)` runs the unit tests that no slow one's job runs. t-lang's
+# were 95 of the 240 seconds Windows's test job took to build, and 44 of
+# Linux's 117.
+#
 # A repo shipping a container image lets the call publish packages:
 #
 #   jobs:
@@ -275,6 +290,14 @@ on:
           See the header.
         type: string
         default: ""
+      unit-tests:
+        description: >-
+          Where a library's own tests (its unit tests) run: `everywhere`, in
+          each test job, or `linux`, in a Linux job of their own, `test
+          (unit)`, so that no test job builds the library a second time for
+          them. Not with light. See the header.
+        type: string
+        default: everywhere
       macos-slow-tests:
         description: >-
           The same on macOS: integration tests that take long there, each
@@ -458,14 +481,16 @@ jobs:
           echo "macos=$macos" >>"$GITHUB_OUTPUT"
       # Here because every job waits for this one: a matrix takes a JSON
       # list, and an expression can't split a string. A job each, Linux's
-      # test binaries, then Linux's unit tests, then macOS's: the test, the
-      # job's name, its runner and whether it's a unit test. A run that
-      # doesn't test macOS has no macOS test job to take them from.
+      # test binaries, then Linux's unit tests, then the rest of those with
+      # `unit-tests: linux`, then macOS's: the test, the job's name, its
+      # runner, whether it's a unit test and whether it's the rest. A run
+      # that doesn't test macOS has no macOS test job to take them from.
       - id: slow-tests
         name: The slow tests, as a list
         env:
           SLOW_TESTS: ${{ inputs.slow-tests }}
           SLOW_UNIT_TESTS: ${{ inputs.slow-unit-tests }}
+          UNIT_TESTS: ${{ inputs.unit-tests }}
           MACOS_SLOW_TESTS: >-
             ${{ steps.macos.outputs.macos == 'true' && inputs.macos-slow-tests || '' }}
           LINUX: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
@@ -500,10 +525,22 @@ jobs:
           linux=$(jobs "$LINUX" "" false $SLOW_TESTS)
           # shellcheck disable=SC2086 # one argument per name
           unit=$(jobs "$LINUX" "" true $SLOW_UNIT_TESTS)
+          case "$UNIT_TESTS" in
+            everywhere) rest='[]' ;;
+            linux)
+              rest=$(jq -cn --arg os "$LINUX" \
+                '[{test: "unit", name: "unit", os: $os, unit: true, rest: true}]')
+              ;;
+            *)
+              echo "::error::unit-tests: everywhere or linux, not $UNIT_TESTS"
+              exit 1
+              ;;
+          esac
           # shellcheck disable=SC2086 # one argument per name
           macos=$(jobs macos-latest ", macos-latest" false $MACOS_SLOW_TESTS)
-          echo "json=$(jq -cn --argjson linux "$linux" --argjson unit "$unit" --argjson macos "$macos" \
-            '$linux + $unit + $macos')" >>"$GITHUB_OUTPUT"
+          echo "json=$(jq -cn --argjson linux "$linux" --argjson unit "$unit" \
+            --argjson rest "$rest" --argjson macos "$macos" \
+            '$linux + $unit + $rest + $macos')" >>"$GITHUB_OUTPUT"
 
   fmt:
     needs: changes
@@ -565,23 +602,48 @@ jobs:
         with:
           cache-bin: false
       - if: >-
+          inputs.unit-tests != 'linux' && (
           runner.os == 'Linux' && inputs.slow-tests == '' && inputs.slow-unit-tests == ''
           || runner.os == 'macOS' && inputs.macos-slow-tests == ''
-          || runner.os == 'Windows'
+          || runner.os == 'Windows')
         run: cargo test --workspace --all-features --locked
+      # The same but for the libraries' unit tests, with `unit-tests: linux`
+      # (see the header): each binary's tests and each integration test,
+      # named, as cargo refuses a pattern that matches none; then the doc
+      # tests, if a library has any (without one, `--doc` is an error).
+      - if: >-
+          inputs.unit-tests == 'linux' && (
+          runner.os == 'Linux' && inputs.slow-tests == '' && inputs.slow-unit-tests == ''
+          || runner.os == 'macOS' && inputs.macos-slow-tests == ''
+          || runner.os == 'Windows')
+        name: cargo test, but for the unit tests
+        shell: bash
+        run: |
+          names=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name' | tr -d '\r')
+          tests=(--bins)
+          while IFS= read -r name; do
+            [[ -n "$name" ]] && tests+=(--test "$name")
+          done <<<"$names"
+          cargo test --workspace --all-features --locked "${tests[@]}"
+          if cargo metadata --no-deps --format-version 1 --locked \
+            | jq -e 'any(.packages[].targets[]; .doctest)' >/dev/null; then
+            cargo test --workspace --all-features --locked --doc
+          fi
       # The same but for this platform's slow tests, which have jobs of their
-      # own (see the header): build it all as `cargo test` would, noting
-      # which test binaries are theirs, and which are the libraries' unit
-      # tests; run every target it tests, each through a script that passes
-      # those binaries by and starts a library's with a `--skip` for each of
-      # the slow unit tests; then the doc tests, if a library has any
-      # (without one, `--doc` is an error).
+      # own (see the header): build it all as `cargo test` would, or as the
+      # step before does with `unit-tests: linux`, noting which test binaries
+      # are theirs, and which are the libraries' unit tests; run every
+      # target it tests, each through a script that passes those binaries by
+      # and starts a library's with a `--skip` for each of the slow unit
+      # tests; then the doc tests, if a library has any.
       - if: >-
           runner.os == 'Linux' && (inputs.slow-tests != '' || inputs.slow-unit-tests != '')
           || runner.os == 'macOS' && inputs.macos-slow-tests != ''
         name: cargo test, but for the slow tests
         shell: bash
         env:
+          UNIT_TESTS: ${{ inputs.unit-tests }}
           SLOW_TESTS: >-
             ${{ runner.os == 'Linux' && inputs.slow-tests
             || runner.os == 'macOS' && inputs.macos-slow-tests || '' }}
@@ -589,7 +651,18 @@ jobs:
           SLOW_BINARIES: ${{ runner.temp }}/slow-binaries
           LIBRARY_BINARIES: ${{ runner.temp }}/library-binaries
         run: |
-          cargo test --workspace --all-features --locked --no-run \
+          build=()
+          run=(--tests)
+          if [[ "$UNIT_TESTS" == linux ]]; then
+            names=$(cargo metadata --no-deps --format-version 1 --locked \
+              | jq -r '.packages[].targets[] | select(.kind == ["test"]) | .name')
+            build=(--bins)
+            while IFS= read -r name; do
+              [[ -n "$name" ]] && build+=(--test "$name")
+            done <<<"$names"
+            run=("${build[@]}")
+          fi
+          cargo test --workspace --all-features --locked --no-run "${build[@]}" \
             --message-format json-render-diagnostics >"$RUNNER_TEMP/built.json"
           # shellcheck disable=SC2086 # one argument per name
           jq -r '
@@ -621,7 +694,7 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           runner=CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host")_RUNNER
           env "$runner=$RUNNER_TEMP/but-slow" \
-            cargo test --workspace --all-features --locked --tests
+            cargo test --workspace --all-features --locked "${run[@]}"
           if cargo metadata --no-deps --format-version 1 --locked \
             | jq -e 'any(.packages[].targets[]; .doctest)' >/dev/null; then
             cargo test --workspace --all-features --locked --doc
@@ -676,11 +749,23 @@ jobs:
         run: |
           touch "$RUNNER_TEMP/test-cache-start"
           find "$FORGE_TEST_CACHE" -type f | sort >"$RUNNER_TEMP/test-cache-restored"
+      # With `unit-tests: linux`, `test (unit)` is the rest of the unit tests,
+      # those no slow one's job runs (see the header).
       - env:
           TEST: ${{ matrix.test }}
           UNIT: ${{ matrix.unit }}
+          REST: ${{ matrix.rest || false }}
+          SLOW_UNIT_TESTS: ${{ inputs.slow-unit-tests }}
         run: |
-          if [[ "$UNIT" == true ]]; then
+          if [[ "$REST" == true ]]; then
+            set -f
+            skips=()
+            for name in $SLOW_UNIT_TESTS; do
+              skips+=(--skip "$name")
+            done
+            set +f
+            cargo test --workspace --all-features --locked --lib -- "${skips[@]}"
+          elif [[ "$UNIT" == true ]]; then
             cargo test --workspace --all-features --locked --lib -- "$TEST"
           else
             cargo test --workspace --all-features --locked --test "$TEST"
