@@ -237,7 +237,10 @@ moves along with compatible changes:
   tests it matches by, with `--skip NAME`. `macos: releases` keeps macOS's
   runners, GitHub's scarcest, to the pull requests that change the version
   `rust-release.yml` releases; every push to the default branch tests macOS
-  as before, and the next push doesn't cancel its run.
+  as before, and the next push doesn't cancel its run. `test-cache: true`
+  gives each slow test's job a directory, `FORGE_TEST_CACHE`, kept from the
+  default branch's last run of it, for what a test can take from there
+  rather than make again.
 - [`rust-release.yml`](.github/workflows/rust-release.yml): on a `vX.Y.Z`
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and
