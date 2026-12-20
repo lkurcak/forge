@@ -80,8 +80,9 @@ name: Rust CI
 # default branch, left it, on the same image of the runner (a new image
 # starts it empty). A push's, scheduled or manual run keeps what the tests
 # touched in it, a file whose time changed, and saves that for the runs
-# after it; a pull request's saves nothing, so it starts from the default
-# branch's, whatever its own last run made, and doesn't wait for a save.
+# after it if they made anything new; a pull request's saves nothing, so it
+# starts from the default branch's, whatever its own last run made, and
+# doesn't wait for a save.
 # What a test keeps it names by all that it depends on, its inputs and the
 # tools' versions, as nothing else tells an old file from a new one.
 #
@@ -671,7 +672,10 @@ jobs:
           key: ${{ steps.test-cache.outputs.key }}-${{ github.run_id }}
           restore-keys: ${{ steps.test-cache.outputs.key }}-
       - if: inputs.test-cache
-        run: touch "$RUNNER_TEMP/test-cache-start"
+        name: What the tests start with
+        run: |
+          touch "$RUNNER_TEMP/test-cache-start"
+          find "$FORGE_TEST_CACHE" -type f | sort >"$RUNNER_TEMP/test-cache-restored"
       - env:
           TEST: ${{ matrix.test }}
           UNIT: ${{ matrix.unit }}
@@ -681,13 +685,17 @@ jobs:
           else
             cargo test --workspace --all-features --locked --test "$TEST"
           fi
-      # Only what the tests touched, if anything, after they passed.
+      # Only what the tests touched, after they passed, and only if they
+      # made something new: else what this run started from still holds all
+      # they used, and the run after it starts from that.
       - if: inputs.test-cache && github.event_name != 'pull_request'
         id: test-cache-used
         name: What the tests used
         run: |
           find "$FORGE_TEST_CACHE" -type f ! -newer "$RUNNER_TEMP/test-cache-start" -delete
-          if [[ -n "$(find "$FORGE_TEST_CACHE" -type f -print -quit)" ]]; then
+          new=$(find "$FORGE_TEST_CACHE" -type f | sort | comm -13 "$RUNNER_TEMP/test-cache-restored" -)
+          echo "New: $(grep -c . <<<"$new")"
+          if [[ -n "$new" ]]; then
             echo "save=true" >>"$GITHUB_OUTPUT"
           fi
       - if: steps.test-cache-used.outputs.save == 'true'
