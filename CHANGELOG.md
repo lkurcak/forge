@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `rust-ci.yml`'s `unit-tests` input, `everywhere` by default: with
+  `linux`, a library's unit tests run in a Linux job of their own,
+  `test (unit)`, the rest of them where `slow-unit-tests` has some, and
+  each test job builds and runs the binaries' tests, the integration tests
+  and the doc tests alone. A library's unit tests are the library compiled
+  again with `cfg(test)`: t-lang's were 95 of the 240 seconds Windows's
+  test job took to build, and 44 of Linux's 117.
+
 - `rust-ci.yml`'s `test-cache` input: each job of a slow test gets a
   directory, which `FORGE_TEST_CACHE` names, that starts as the default
   branch's last run of the job left it, on the same image of the runner,

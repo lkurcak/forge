@@ -234,7 +234,11 @@ moves along with compatible changes:
   too. `slow-unit-tests` gives a Linux job of its own to a library's unit
   test that takes long, one that sees what the library doesn't export, by a
   filter as `cargo test --lib -- NAME` takes it: the test job passes the
-  tests it matches by, with `--skip NAME`. `macos: releases` keeps macOS's
+  tests it matches by, with `--skip NAME`. `unit-tests: linux` runs a
+  library's unit tests, the library compiled again with `cfg(test)`, in a
+  Linux job of their own, `test (unit)`, so that no test job builds the
+  library twice; for a repo whose unit tests are the same on every
+  platform. `macos: releases` keeps macOS's
   runners, GitHub's scarcest, to the pull requests that change the version
   `rust-release.yml` releases; every push to the default branch tests macOS
   as before, and the next push doesn't cancel its run. `test-cache: true`
