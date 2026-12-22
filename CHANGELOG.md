@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `rust-ci.yml` publishes no image for a push that changes nothing but
+  `BACKLOG.md`, `backlog/`, `CLAUDE.md`, `PROJECT.md` and the `untested`
+  paths since the commit `latest` was built from: it was the same image
+  under a new digest, and what follows `latest` restarted for nothing. The
+  commit an app reports (`GIT_COMMIT`) is then the last one that changed it,
+  not always the default branch's last. With a container, `untested` can't
+  name a path the image holds.
+
 ### Fixed
 
 - `rust-release.yml` published a release without the archive of a target

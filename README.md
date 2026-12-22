@@ -212,22 +212,27 @@ moves along with compatible changes:
   stable is better off without that second Linux test run. With
   `container: true` it builds and publishes a multi-arch image to ghcr.io
   instead of testing on macOS and Windows. Pushes to the default branch
-  publish it as `latest`, and while the registry lacks Cargo.toml's version,
-  as `X.Y.Z` and `X.Y` too: merging a version bump releases the image, once,
-  and tags build nothing. The build gets the commit as the build arg
-  `GIT_COMMIT`: a Dockerfile can declare `ARG GIT_COMMIT` in its last stage
-  and pass it on as an `ENV`, so the app's health check can report it
-  without making earlier layers miss the cache. With `light: true`, for repos
-  whose Actions minutes are billed (private ones), it's a sanity check: one
-  Linux job on pull requests (fmt, clippy and, unless `tests: false`, the
-  tests), and on pushes only the image, for linux/amd64 unless
-  `arm64: true`. Pull requests from `forge deps` skip even that one job.
+  that change it publish it as `latest`, and while the registry lacks
+  Cargo.toml's version, as `X.Y.Z` and `X.Y` too: merging a version bump
+  releases the image, once, and tags build nothing. The build gets the
+  commit as the build arg `GIT_COMMIT`: a Dockerfile can declare
+  `ARG GIT_COMMIT` in its last stage and pass it on as an `ENV`, so the
+  app's health check can report it without making earlier layers miss the
+  cache. With `light: true`, for repos whose Actions minutes are billed
+  (private ones), it's a sanity check: one Linux job on pull requests (fmt,
+  clippy and, unless `tests: false`, the tests), and on pushes only the
+  image, for linux/amd64 unless `arm64: true`. Pull requests from `forge deps`
+  skip even that one job.
   A pull request or push that changes nothing but `BACKLOG.md`, `backlog/`,
   `CLAUDE.md` and `PROJECT.md`, which no check reads, skips the checks, and
-  `ci / ok` passes: a backlog edit merges in about a minute. `untested` adds
-  paths of the repo's own to that list; anything else, or anything it can't
-  tell, runs everything. `slow-tests` names integration tests that take
-  long: on Linux each runs in a job of its own beside the test job, which
+  `ci / ok` passes: a backlog edit merges in about a minute. A push that
+  changes nothing else since the commit `latest` was built from publishes no
+  image, so what follows `latest` doesn't restart for nothing, and the
+  `GIT_COMMIT` an app reports is the last commit that changed it. `untested`
+  adds paths of the repo's own to that list, ones the image doesn't hold
+  either; anything else, or anything it can't tell, runs everything.
+  `slow-tests` names integration tests that take long: on Linux each runs
+  in a job of its own beside the test job, which
   runs everything else, so a pull request waits for the longest of them
   rather than their sum (cargo runs test binaries one after another).
   `macos-slow-tests` does the same on macOS, for a test that's long there

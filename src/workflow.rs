@@ -686,7 +686,8 @@ jobs:
 
     /// rust-ci.yml and t-ci.yml tell alike which changes skip the checks:
     /// each has the `untested` input, and every step `changes` (rust-ci's
-    /// job, its light `ok`, and t-ci's `ok`) runs the same script.
+    /// job, its `container`, its light `ok`, and t-ci's `ok`) runs the same
+    /// script.
     #[test]
     fn the_ci_workflows_skip_alike() {
         let mut scripts = Vec::new();
@@ -704,12 +705,42 @@ jobs:
                 }
             }
         }
-        assert_eq!(scripts.len(), 3);
+        assert_eq!(scripts.len(), 4);
         assert!(scripts[0].contains("list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)"));
         assert!(scripts.iter().all(|s| *s == scripts[0]));
         for name in ["rust-ci", "t-ci"] {
             let uses = format!("lkurcak/forge/.github/workflows/{name}.yml@v1");
             assert!(local("ci.yml", &uses).unwrap().has_input("untested"));
+        }
+    }
+
+    /// A push that leaves the image as it was publishes nothing: every step
+    /// of `container` after the one that tells, and of `container-publish`
+    /// after the one that counts what was built, asks it first.
+    #[test]
+    fn a_push_that_leaves_the_image_alone_publishes_nothing() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
+        let yaml: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (job, id, asks) in [
+            (
+                "container",
+                "changes",
+                "steps.changes.outputs.checked != 'false'",
+            ),
+            (
+                "container-publish",
+                "digests",
+                "steps.digests.outputs.built == 'true'",
+            ),
+        ] {
+            let steps = yaml["jobs"][job]["steps"].as_array().unwrap();
+            let tells = steps.iter().position(|step| step["id"] == id).unwrap();
+            let after = &steps[tells + 1..];
+            assert!(after.len() >= 4, "{job} has {} steps after", after.len());
+            for step in after {
+                let condition = step["if"].as_str().unwrap_or_default();
+                assert!(condition.ends_with(asks), "{job}: {step}");
+            }
         }
     }
 
