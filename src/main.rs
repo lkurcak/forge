@@ -1,3 +1,4 @@
+mod cache;
 mod cargo;
 mod days;
 mod dependabot;
@@ -5,6 +6,7 @@ mod deps;
 mod diff;
 mod docker;
 mod gh;
+mod http;
 mod init;
 mod land;
 mod leaks;
@@ -274,12 +276,17 @@ fn cache_dir() -> Option<PathBuf> {
 /// How many repositories to work on at once.
 const WORKERS: usize = 8;
 
+/// As many, where the work is waiting for the GitHub API, which takes about a
+/// third of a second to answer anything. GitHub allows 100 requests at once.
+const API_WORKERS: usize = 16;
+
 fn sync(gh: &Gh, manifest: &Manifest, names: &[String], mode: Mode) -> Result<ExitCode> {
     let repos = select(manifest, names)?;
     let progress = Progress::new(&repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>());
     let mut failed = false;
 
     in_parallel(
+        API_WORKERS,
         &repos,
         |i, repo| {
             progress.start(i);
@@ -336,11 +343,12 @@ fn report(name: &str, outcome: &Outcome, mode: Mode) -> String {
     text
 }
 
-/// Maps `items` through `f` on a few threads, handing each result to `emit`
+/// Maps `items` through `f` on `workers` threads, handing each result to `emit`
 /// as soon as it and every result before it are in, so output keeps the
 /// items' order without waiting for all of them. `f` and `emit` get the
 /// item's index too.
 fn in_parallel<T: Sync, R: Send>(
+    workers: usize,
     items: &[T],
     f: impl Fn(usize, &T) -> R + Sync,
     emit: impl FnMut(usize, R) + Send,
@@ -357,7 +365,7 @@ fn in_parallel<T: Sync, R: Send>(
         emit,
     });
     thread::scope(|scope| {
-        for _ in 0..WORKERS.min(items.len()) {
+        for _ in 0..workers.min(items.len()) {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -410,6 +418,7 @@ fn list(gh: &Gh, manifest: &Manifest) -> Result<ExitCode> {
             .collect::<Vec<_>>()
     };
     in_parallel(
+        API_WORKERS,
         &manifest.repos,
         |_, repo| calls(repo),
         |i, calls| {

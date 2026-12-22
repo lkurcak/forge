@@ -122,6 +122,7 @@ pub fn run(
 
     let (mut found, mut failed) = (0, 0);
     crate::in_parallel(
+        crate::WORKERS,
         &repos,
         |_, name| {
             let dir = root.join(format!("{name}.git"));
@@ -408,13 +409,9 @@ mod tests {
         );
     }
 
-    /// Runs gitleaks for real, so only where it's installed.
     #[test]
+    #[ignore = "runs gitleaks, which CI's machines don't have"]
     fn scans_only_new_commits_but_keeps_reporting() {
-        if Command::new("gitleaks").arg("version").output().is_err() {
-            eprintln!("gitleaks isn't installed; skipping");
-            return;
-        }
         let tmp = std::env::temp_dir().join(format!("forge-leaks-{}", std::process::id()));
         let (src, bare) = (tmp.join("src"), tmp.join("bare.git"));
         fs::create_dir_all(&src).unwrap();

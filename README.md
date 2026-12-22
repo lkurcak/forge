@@ -445,6 +445,17 @@ When gh isn't signed in as the owner, as for an organization, it uses the
 active account's token instead, which needs admin access to the owner's
 repos. `GH_TOKEN` overrides both.
 
+## API requests
+
+GitHub allows an account 5,000 API requests an hour, whoever makes them.
+forge keeps the answers in `forge/api` in the cache directory
+(`$XDG_CACHE_HOME`, else `~/.cache`; `%LOCALAPPDATA%` on Windows) and asks
+GitHub only whether each still holds, which doesn't count while it does.
+Files are read once per version, not once per run. So the first `forge
+check` costs about 17 requests per repo, and later ones what changed since,
+plus whatever GitHub refuses. An answer nothing has asked for in a month is
+deleted, and so can all of them be, at any time.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

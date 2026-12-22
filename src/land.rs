@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::days;
 use crate::gh::Gh;
+use crate::http::Refusal;
 
 /// Conclusions that count as passed.
 const PASSED: [&str; 3] = ["success", "skipped", "neutral"];
@@ -288,29 +289,23 @@ fn look(gh: &Gh, repo: &str, number: u64, start: i64) -> Result<Look> {
                     done["sha"].as_str().unwrap_or_default().to_owned(),
                 ))),
                 Err(err) => {
-                    let msg = format!("{err:#}");
                     // Merged meanwhile, by auto-merge, say.
                     let now = gh.get(&format!("repos/{repo}/pulls/{number}"))?;
                     if now["merged"] == true {
                         let sha = now["merge_commit_sha"].as_str().unwrap_or_default();
                         return Ok(Look::Merged(merged(sha.to_owned())));
                     }
-                    if msg.contains("(HTTP 409)") {
+                    match Refusal::of(&err) {
                         // Its head moved: look again.
-                        return Ok(Look::Waiting(Waiting::default()));
+                        Some(r) if r.status == 409 => Ok(Look::Waiting(Waiting::default())),
+                        Some(r) if matches!(r.status, 403 | 405 | 422) => {
+                            Ok(Look::Failed(format!(
+                                "passed its checks, but GitHub won't merge it: {}",
+                                r.message.split_whitespace().collect::<Vec<_>>().join(" ")
+                            )))
+                        }
+                        _ => Err(err),
                     }
-                    if ["(HTTP 403)", "(HTTP 405)", "(HTTP 422)"]
-                        .iter()
-                        .any(|code| msg.contains(code))
-                    {
-                        let msg = msg.split_once(": ").map_or(msg.as_str(), |(_, m)| m);
-                        let msg = msg.trim_start_matches("gh: ");
-                        return Ok(Look::Failed(format!(
-                            "passed its checks, but GitHub won't merge it: {}",
-                            msg.split_whitespace().collect::<Vec<_>>().join(" ")
-                        )));
-                    }
-                    Err(err)
                 }
             }
         }

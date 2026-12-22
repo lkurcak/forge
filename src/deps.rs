@@ -21,6 +21,7 @@ use serde_json::Value;
 use toml::Table;
 
 use crate::gh::{Gh, NewPr, Status};
+use crate::http::says;
 use crate::manifest::{Manifest, Repo};
 use crate::progress::Progress;
 
@@ -122,6 +123,7 @@ pub fn run(
 ) -> ExitCode {
     let mut plans: Vec<Option<Result<Plan>>> = repos.iter().map(|_| None).collect();
     crate::in_parallel(
+        crate::API_WORKERS,
         repos,
         |_, repo| plan(gh, manifest, repo, named),
         |i, plan| plans[i] = Some(plan),
@@ -204,7 +206,7 @@ fn plan(gh: &Gh, manifest: &Manifest, repo: &Repo, named: bool) -> Result<Plan> 
 fn has_alerts(gh: &Gh, repo: &str) -> Result<bool> {
     let path = format!("repos/{repo}/dependabot/alerts?state=open&ecosystem=rust&per_page=1");
     match gh.get(&path) {
-        Err(err) if err.to_string().contains("alerts are disabled") => Ok(false),
+        Err(err) if says(&err, "alerts are disabled") => Ok(false),
         result => Ok(result?.as_array().is_some_and(|a| !a.is_empty())),
     }
 }

@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::cargo::Workspace;
 use crate::diff::subset;
 use crate::gh::Gh;
+use crate::http::{not_found, says};
 use crate::manifest::{Actions, Manifest, Needs, Repo, Ruleset, Runners};
 use crate::workflow::{Call, Permissions};
 
@@ -74,14 +75,8 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
 
     let mut calls = Vec::new();
     for workflow in &manifest.workflows {
-        let call = match workflow.call(gh, owner, &repo.name) {
-            Ok(call) => call,
-            Err(err) => {
-                outcome.errors.push(format!("{err:#}"));
-                None
-            }
-        };
-        calls.push(call);
+        let call = workflow.call(gh, owner, &repo.name);
+        calls.push(outcome.value(call).flatten());
     }
     pins_behind(gh, manifest, repo, &mut outcome);
     let public = actual["private"] == false;
@@ -99,8 +94,10 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
         }
     }
 
+    let alerts = outcome.value(crate::dependabot::alerts(gh, &base));
     if !needs.settings.is_empty() {
-        let result = settings_drift(gh, mode, &base, &needs.settings, &actual);
+        let alerts_on = alerts.as_ref().map(|a| !a.is_null());
+        let result = settings_drift(gh, mode, &base, &needs.settings, &actual, alerts_on);
         outcome.record(result);
     }
 
@@ -155,7 +152,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
         }
     }
 
-    match crate::dependabot::check(gh, &base) {
+    match crate::dependabot::check(gh, &base, alerts.as_ref().unwrap_or(&Value::Null)) {
         Ok(findings) => {
             outcome.manual.extend(findings.problems);
             outcome.pending.extend(findings.pending);
@@ -239,6 +236,13 @@ impl Outcome {
             Err(err) => self.errors.push(format!("{err:#}")),
         }
     }
+
+    /// What `result` holds, or nothing and its error recorded.
+    fn value<T>(&mut self, result: Result<T>) -> Option<T> {
+        result
+            .map_err(|err| self.errors.push(format!("{err:#}")))
+            .ok()
+    }
 }
 
 /// What the default branch's files lack: lints in the Cargo manifests, and
@@ -269,21 +273,22 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
 /// in a request of its own: GitHub ignores it when other settings change in
 /// the same one. Its `dependabot_security_updates` is ignored even there, so
 /// it's read and set through `/automated-security-fixes`. `vulnerability_alerts`
-/// (Dependabot alerts) isn't a setting GitHub reports at all; it has an
-/// endpoint of its own.
+/// (Dependabot alerts) isn't a setting GitHub reports at all: whether they're
+/// on is `alerts_on`, from asking for them, and unknown if that failed.
 fn settings_drift(
     gh: &Gh,
     mode: Mode,
     base: &str,
     settings: &Map<String, Value>,
     actual: &Value,
+    alerts_on: Option<bool>,
 ) -> Result<Vec<String>> {
     let mut settings = settings.clone();
     let security = settings.remove("security_and_analysis");
     let alerts = settings.remove("vulnerability_alerts");
     let mut drift = object_drift(gh, mode, "settings", &settings, actual, "PATCH", base)?;
-    if let Some(alerts) = alerts {
-        drift.extend(vulnerability_alerts_drift(gh, mode, base, &alerts)?);
+    if let (Some(alerts), Some(on)) = (alerts, alerts_on) {
+        drift.extend(vulnerability_alerts_drift(gh, mode, base, &alerts, on)?);
     }
     if let Some(mut security) = security {
         // Ignored in the PATCH too, though its own endpoint works.
@@ -314,7 +319,7 @@ fn security_updates_drift(gh: &Gh, mode: Mode, base: &str, wanted: &Value) -> Re
     let fixes = format!("{base}/automated-security-fixes");
     let on = match gh.get(&fixes) {
         Ok(state) => state["enabled"] == true,
-        Err(err) if err.to_string().contains("(HTTP 404)") => false,
+        Err(err) if not_found(&err) => false,
         Err(err) => return Err(err),
     };
     let found = if on { "enabled" } else { "disabled" };
@@ -335,29 +340,24 @@ fn security_updates_drift(gh: &Gh, mode: Mode, base: &str, wanted: &Value) -> Re
     )])
 }
 
-/// Dependabot alerts, on or off. Their endpoint answers 204 when they're on
-/// and 404 when they're off. They're free on private repos too, unlike most
-/// of `security_and_analysis`.
+/// Dependabot alerts, on or off. They're free on private repos too, unlike
+/// most of `security_and_analysis`.
 fn vulnerability_alerts_drift(
     gh: &Gh,
     mode: Mode,
     base: &str,
     wanted: &Value,
+    on: bool,
 ) -> Result<Vec<String>> {
     let wanted = wanted
         .as_bool()
         .context("settings.vulnerability_alerts must be true or false")?;
-    let path = format!("{base}/vulnerability-alerts");
-    let on = match gh.get(&path) {
-        Ok(_) => true,
-        Err(err) if err.to_string().contains("(HTTP 404)") => false,
-        Err(err) => return Err(err),
-    };
     if on == wanted {
         return Ok(Vec::new());
     }
     if mode.applies() {
-        gh.api(if wanted { "PUT" } else { "DELETE" }, &path, None)?;
+        let method = if wanted { "PUT" } else { "DELETE" };
+        gh.api(method, &format!("{base}/vulnerability-alerts"), None)?;
     }
     Ok(vec![format!(
         "settings.vulnerability_alerts: expected {wanted}, found {on}"
@@ -462,7 +462,7 @@ fn rulesets_drift(
         "{base}/rulesets?includes_parents=false&per_page=100"
     )) {
         // Free accounts only get rulesets on public repositories.
-        Err(err) if err.to_string().contains("Upgrade to GitHub Pro") => {
+        Err(err) if says(&err, "Upgrade to GitHub Pro") => {
             outcome
                 .skipped
                 .push("rulesets (private repos need GitHub Pro)".into());
@@ -788,7 +788,377 @@ fn secrets_drift(
 mod tests {
     use serde_json::json;
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::http::fake::Fake;
+    use crate::manifest::Environment;
+
+    const BASE: &str = "repos/me/app";
+    const APPLY: Mode = Mode::Apply {
+        update_secrets: false,
+    };
+
+    fn map(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => panic!("not an object"),
+        }
+    }
+
+    /// What a section reports with `mode`, and what it sends: `f` runs with a
+    /// check first, which must send nothing.
+    fn applied(
+        fake: &std::sync::Arc<Fake>,
+        f: impl Fn(&Gh, Mode) -> Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let checked = f(&fake.gh(), Mode::Check);
+        assert_eq!(fake.written(), Vec::<String>::new());
+        let reported = f(&fake.gh(), APPLY);
+        assert_eq!(checked, reported);
+        (reported, fake.written())
+    }
+
+    #[test]
+    fn settings_take_a_request_each_where_github_ignores_them_together() {
+        let fake = Fake::new(&[(
+            "repos/me/app/automated-security-fixes",
+            json!({ "enabled": false }),
+        )]);
+        let wanted = map(json!({
+            "has_wiki": false,
+            "vulnerability_alerts": true,
+            "security_and_analysis": {
+                "secret_scanning": { "status": "enabled" },
+                "dependabot_security_updates": { "status": "enabled" },
+            },
+        }));
+        let actual = json!({
+            "has_wiki": true,
+            "security_and_analysis": { "secret_scanning": { "status": "disabled" } },
+        });
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            settings_drift(gh, mode, BASE, &wanted, &actual, Some(false)).unwrap()
+        });
+        assert_eq!(reported.len(), 4, "{reported:?}");
+        assert_eq!(
+            sent,
+            [
+                r#"PATCH repos/me/app {"has_wiki":false}"#,
+                "PUT repos/me/app/vulnerability-alerts",
+                // The updates act on alerts, so those go on first.
+                "PUT repos/me/app/vulnerability-alerts",
+                "PUT repos/me/app/automated-security-fixes",
+                r#"PATCH repos/me/app {"security_and_analysis":{"secret_scanning":{"status":"enabled"}}}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_as_wanted_send_nothing() {
+        // No answer for automated-security-fixes: a 404 is off.
+        let fake = Fake::new(&[]);
+        let wanted = map(json!({
+            "has_wiki": false,
+            "vulnerability_alerts": true,
+            "security_and_analysis": { "dependabot_security_updates": { "status": "disabled" } },
+        }));
+        // A private repo reports no security_and_analysis.
+        let actual = json!({ "has_wiki": false });
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            settings_drift(gh, mode, BASE, &wanted, &actual, Some(true)).unwrap()
+        });
+        assert_eq!((reported, sent), (Vec::new(), Vec::new()));
+
+        // Alerts that couldn't be read are neither on nor off.
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            settings_drift(gh, mode, BASE, &wanted, &actual, None).unwrap()
+        });
+        assert_eq!((reported, sent), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn the_allowlist_waits_for_the_permissions_that_make_it() {
+        let permissions = "repos/me/app/actions/permissions";
+        let list = "repos/me/app/actions/permissions/selected-actions";
+        let actions = Actions {
+            permissions: map(json!({ "allowed_actions": "selected" })),
+            workflow: Map::new(),
+            allowlist: map(json!({ "github_owned_allowed": true })),
+        };
+        let fake = Fake::new(&[
+            (permissions, json!({ "allowed_actions": "all" })),
+            (list, json!({ "github_owned_allowed": false })),
+        ]);
+        let run = |actions: &Actions, mode| {
+            let mut outcome = Outcome::default();
+            actions_drift(&fake.gh(), mode, BASE, actions, &mut outcome);
+            assert_eq!(outcome.errors, Vec::<String>::new());
+            (outcome.drift.len(), outcome.skipped.len(), fake.asked())
+        };
+        // There's no list to read while every action is allowed.
+        assert_eq!(
+            run(&actions, Mode::Check),
+            (1, 0, vec![format!("GET {permissions}")])
+        );
+        assert_eq!(
+            run(&actions, APPLY),
+            (
+                2,
+                0,
+                vec![
+                    format!("GET {permissions}"),
+                    format!(r#"PUT {permissions} {{"allowed_actions":"selected"}}"#),
+                    format!("GET {list}"),
+                    format!(r#"PUT {list} {{"github_owned_allowed":true}}"#),
+                ]
+            )
+        );
+        let unselected = Actions {
+            permissions: map(json!({ "allowed_actions": "all" })),
+            ..actions
+        };
+        assert_eq!(
+            run(&unselected, APPLY),
+            (0, 1, vec![format!("GET {permissions}")])
+        );
+    }
+
+    fn ruleset(name: &str, rule: &str) -> Ruleset {
+        Ruleset {
+            name: name.to_owned(),
+            body: json!({ "name": name, "rules": [{ "type": rule }] }),
+        }
+    }
+
+    const RULESETS: &str = "repos/me/app/rulesets?includes_parents=false&per_page=100";
+
+    #[test]
+    fn rulesets_are_made_or_brought_in_line() {
+        let fake = Fake::new(&[
+            (
+                RULESETS,
+                json!([
+                    { "id": 1, "name": "same" },
+                    { "id": 2, "name": "other" },
+                ]),
+            ),
+            (
+                "repos/me/app/rulesets/1",
+                json!({ "id": 1, "name": "same", "rules": [{ "type": "deletion" }] }),
+            ),
+            (
+                "repos/me/app/rulesets/2",
+                json!({ "id": 2, "name": "other", "rules": [{ "type": "update" }] }),
+            ),
+        ]);
+        let wanted = [
+            ruleset("same", "deletion"),
+            ruleset("other", "deletion"),
+            ruleset("new", "deletion"),
+        ];
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            let mut outcome = Outcome::default();
+            rulesets_drift(gh, mode, BASE, &wanted, false, &mut outcome);
+            assert_eq!(outcome.errors, Vec::<String>::new());
+            outcome.drift
+        });
+        assert_eq!(reported.len(), 2, "{reported:?}");
+        assert!(reported[0].starts_with("ruleset other"), "{reported:?}");
+        assert_eq!(reported[1], "ruleset new: missing");
+        assert_eq!(
+            sent,
+            [
+                r#"PUT repos/me/app/rulesets/2 {"name":"other","rules":[{"type":"deletion"}]}"#,
+                r#"POST repos/me/app/rulesets {"name":"new","rules":[{"type":"deletion"}]}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_ruleset_waits_for_the_workflow_it_requires() {
+        let fake = Fake::new(&[(RULESETS, json!([]))]);
+        let wanted = [ruleset("require-ci", "required_status_checks")];
+        let run = |mode| {
+            let mut outcome = Outcome::default();
+            rulesets_drift(&fake.gh(), mode, BASE, &wanted, true, &mut outcome);
+            (outcome.drift, outcome.skipped, fake.written().len())
+        };
+        let missing = vec!["ruleset require-ci: missing".to_owned()];
+        assert_eq!(run(Mode::Check), (missing, vec![], 0));
+        let skipped = "ruleset require-ci (install required workflows first)";
+        assert_eq!(run(APPLY), (vec![], vec![skipped.to_owned()], 0));
+    }
+
+    #[test]
+    fn rulesets_a_plan_leaves_out_are_skipped() {
+        let fake = Fake::new(&[]);
+        let run = |message: &str| {
+            fake.refuse("GET", RULESETS, 403, message);
+            let mut outcome = Outcome::default();
+            let wanted = [ruleset("r", "deletion")];
+            rulesets_drift(&fake.gh(), APPLY, BASE, &wanted, false, &mut outcome);
+            (outcome.skipped.len(), outcome.errors.len())
+        };
+        let plan = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+        assert_eq!(run(plan), (1, 0));
+        assert_eq!(run("Resource not accessible"), (0, 1));
+    }
+
+    #[test]
+    fn variables_are_made_changed_and_deleted() {
+        let fake = Fake::new(&[(
+            "repos/me/app/actions/variables?per_page=100",
+            json!({ "variables": [
+                { "name": "SAME", "value": "1" },
+                { "name": "OTHER", "value": "1" },
+                { "name": "BANNED", "value": "1" },
+                { "name": "OWN", "value": "1" },
+            ] }),
+        )]);
+        let variable = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let needs = Needs {
+            variables: BTreeMap::from([
+                variable("SAME", "1"),
+                variable("OTHER", "2"),
+                variable("NEW", "3"),
+            ]),
+            forbidden_variables: BTreeMap::from([
+                variable("BANNED", "it's public"),
+                variable("ABSENT", "it's public"),
+            ]),
+            ..Needs::default()
+        };
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            variables_drift(gh, mode, BASE, &needs).unwrap()
+        });
+        assert_eq!(
+            reported,
+            [
+                "variable NEW: missing",
+                "variable OTHER: expected \"2\", found \"1\"",
+                "variable BANNED: shouldn't exist (it's public)",
+            ]
+        );
+        assert_eq!(
+            sent,
+            [
+                r#"POST repos/me/app/actions/variables {"name":"NEW","value":"3"}"#,
+                r#"PATCH repos/me/app/actions/variables/OTHER {"name":"OTHER","value":"2"}"#,
+                "DELETE repos/me/app/actions/variables/BANNED",
+            ]
+        );
+    }
+
+    #[test]
+    fn environments_take_deployments_from_their_tags_alone() {
+        let tags_only = json!({ "protected_branches": false, "custom_branch_policies": true });
+        let fake = Fake::new(&[
+            (
+                "repos/me/app/environments?per_page=100",
+                json!({ "environments": [
+                    { "name": "release", "deployment_branch_policy": tags_only },
+                    { "name": "open", "deployment_branch_policy": null },
+                ] }),
+            ),
+            (
+                "repos/me/app/environments/release/deployment-branch-policies?per_page=100",
+                json!({ "branch_policies": [
+                    { "id": 1, "name": "v*", "type": "tag" },
+                    { "id": 2, "name": "main", "type": "branch" },
+                ] }),
+            ),
+        ]);
+        let environment = |name: &str, tags: &[&str]| {
+            let deploy_tags = tags.iter().map(ToString::to_string).collect();
+            (name.to_owned(), Environment { deploy_tags })
+        };
+        let needs = Needs {
+            environments: BTreeMap::from([
+                environment("new", &[]),
+                environment("open", &["v*"]),
+                environment("release", &["v*", "w*"]),
+            ]),
+            ..Needs::default()
+        };
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            environments_drift(gh, mode, BASE, &needs).unwrap()
+        });
+        assert_eq!(
+            reported,
+            [
+                "environment new: missing",
+                "environment open: deployment policy expected tags only, found null",
+                "environment open: tag v* can't deploy",
+                "environment release: tag w* can't deploy",
+                "environment release: \"branch\" \"main\" can deploy",
+            ]
+        );
+        let policies = "deployment-branch-policies";
+        assert_eq!(
+            sent,
+            [
+                "PUT repos/me/app/environments/new".to_owned(),
+                format!(
+                    "PUT repos/me/app/environments/open {}",
+                    json!({ "deployment_branch_policy": tags_only })
+                ),
+                format!(
+                    r#"POST repos/me/app/environments/open/{policies} {{"name":"v*","type":"tag"}}"#
+                ),
+                format!(
+                    r#"POST repos/me/app/environments/release/{policies} {{"name":"w*","type":"tag"}}"#
+                ),
+                format!("DELETE repos/me/app/environments/release/{policies}/2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn secrets_are_set_from_their_files() {
+        let dir = std::env::temp_dir().join(format!("forge-secrets-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("token"), "abc\n").unwrap();
+        let path = dir.join("forge.toml");
+        fs::write(&path, "owner = \"me\"\n[repos.app]\n").unwrap();
+        let manifest = Manifest::load(&path).unwrap();
+        let secret = |name: &str, file: &str| (name.to_owned(), dir.join(file));
+        let needs = Needs {
+            secrets: BTreeMap::from([
+                secret("HAS", "token"),
+                secret("LOST", "nope"),
+                secret("NEW", "token"),
+            ]),
+            forbidden_secrets: vec!["OLD".to_owned(), "ABSENT".to_owned()],
+            ..Needs::default()
+        };
+        let actual = json!({ "secrets": [{ "name": "HAS" }, { "name": "OLD" }] });
+        let fake = Fake::new(&[]);
+        let run = |mode| {
+            let (gh, repo) = (fake.gh(), &manifest.repos[0]);
+            let mut manual = Vec::new();
+            let drift = secrets_drift(&gh, mode, "me", repo, &needs, &actual, &mut manual).unwrap();
+            assert_eq!(manual.len(), 2, "{manual:?}");
+            assert!(manual[0].starts_with("secret LOST: missing"), "{manual:?}");
+            assert_eq!(manual[1], "secret OLD: should be removed");
+            (drift, fake.written())
+        };
+        let new = "secret NEW: missing".to_owned();
+        let set = |name: &str| format!("SECRET me/app {name}=\"abc\"");
+        assert_eq!(run(Mode::Check), (vec![new.clone()], vec![]));
+        assert_eq!(run(APPLY), (vec![new.clone()], vec![set("NEW")]));
+        let update = Mode::Apply {
+            update_secrets: true,
+        };
+        assert_eq!(
+            run(update),
+            (
+                vec!["secret HAS: updated".to_owned(), new],
+                vec![set("HAS"), set("NEW")]
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn runners(list: &[(&str, &str, &[&str])]) -> Value {
         let runners: Vec<Value> = list
