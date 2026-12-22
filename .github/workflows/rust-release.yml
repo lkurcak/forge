@@ -48,7 +48,7 @@ on:
           Build WINGET_TARGETS and submit {owner}.{repo} to winget-pkgs from
           them, with a classic token in the WINGET_PAT secret. The first
           version has to be submitted with forge's scripts/winget-new.sh,
-          since the action only updates existing packages.
+          since the job only updates existing packages.
         type: boolean
         default: false
 
@@ -81,10 +81,12 @@ jobs:
     concurrency:
       group: release-tag-${{ github.repository }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       - name: Tag a new version, and release it
         env:
           GH_TOKEN: ${{ github.token }}
@@ -119,7 +121,7 @@ jobs:
       binaries: ${{ steps.matrix.outputs.any }}
       bin: ${{ steps.bin.outputs.bin }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # A tag pushed from a PR branch before its squash merge points at a
@@ -132,7 +134,9 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME points at a commit that isn't on $DEFAULT_BRANCH: tag the merged commit instead"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
       # Every crate that gets published shares the version (all of them, if
       # none is published).
       - name: Check tag matches Cargo.toml version
@@ -227,9 +231,10 @@ jobs:
       ARCHIVE: ${{ github.event.repository.name }}-v${{ needs.verify.outputs.version }}-${{ matrix.target }}
       BIN: ${{ needs.verify.outputs.bin }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - if: contains(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -252,7 +257,7 @@ jobs:
           else
             tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARCHIVE }}
           path: ${{ env.ARCHIVE }}.*
@@ -267,9 +272,11 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish --workspace --locked
         env:
@@ -283,7 +290,7 @@ jobs:
       contents: write
     steps:
       - if: needs.verify.outputs.binaries == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -310,18 +317,18 @@ jobs:
       VERSION: ${{ needs.verify.outputs.version }}
       PRIVATE: ${{ github.event.repository.private }}
     steps:
-      - uses: actions/create-github-app-token@v3
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app-token
         with:
           app-id: ${{ vars.TAP_APP_ID }}
           private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
           repositories: homebrew-tap
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.TAP }}
           token: ${{ steps.app-token.outputs.token }}
       - if: env.PRIVATE == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/dist
           merge-multiple: true
@@ -414,11 +421,38 @@ jobs:
           else
             echo "::warning::${OWNER}.${REPO} isn't in winget-pkgs yet; submit the first version with forge's scripts/winget-new.sh"
           fi
+      # komac itself, one version checked by its hash, since it gets a token
+      # that can write to every public repo of the owner's. winget-releaser, the
+      # action used before, gave it to whichever komac was the newest that day.
       - if: steps.exists.outputs.exists == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: ${{ github.repository_owner }}.${{ github.event.repository.name }}
-          version: ${{ needs.verify.outputs.version }}
-          installers-regex: -pc-windows-msvc\.zip$
-          release-tag: ${{ github.ref_name }}
-          token: ${{ secrets.WINGET_PAT }}
+        name: Install komac
+        env:
+          KOMAC_VERSION: 2.17.2
+          KOMAC_SHA256: b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966
+        run: |
+          curl -fsSLo komac.tar.gz "https://github.com/russellbanks/Komac/releases/download/v${KOMAC_VERSION}/komac-${KOMAC_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${KOMAC_SHA256}  komac.tar.gz" | sha256sum --check
+          tar -xzf komac.tar.gz komac
+      - if: steps.exists.outputs.exists == 'true'
+        name: Find the release's Windows archives
+        id: archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          urls=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+            --jq '[.assets[] | select(.name | endswith("-pc-windows-msvc.zip")) | .browser_download_url] | join(" ")')
+          [ -n "$urls" ] || { echo "::error::${GITHUB_REF_NAME} has no windows-msvc zips"; exit 1; }
+          echo "urls=$urls" >> "$GITHUB_OUTPUT"
+      - if: steps.exists.outputs.exists == 'true'
+        name: Submit it to winget-pkgs
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_PAT }}
+          KOMAC_FORK_OWNER: ${{ github.repository_owner }}
+          PACKAGE: ${{ github.repository_owner }}.${{ github.event.repository.name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          URLS: ${{ steps.archives.outputs.urls }}
+        run: |
+          read -ra urls <<<"$URLS"
+          ./komac sync-fork
+          ./komac update "$PACKAGE" --version "$VERSION" --urls "${urls[@]}" --submit
+          ./komac cleanup --only-merged
