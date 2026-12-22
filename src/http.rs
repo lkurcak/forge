@@ -1,0 +1,474 @@
+//! The requests forge makes itself: to the GitHub API, and to crates.io for
+//! what's published there. One pool of connections serves a whole run, where
+//! a `gh` per request spent most of its time starting and shaking hands.
+
+use std::fmt::{self, Write as _};
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use ureq::config::RedirectAuthHeaders;
+use ureq::http;
+
+/// How long one request may take.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The largest response read: GitHub's own limit for a blob.
+const MAX_BODY: u64 = 100 * 1024 * 1024;
+
+/// GitHub and crates.io both refuse requests that don't say who's asking.
+const USER_AGENT: &str = "forge (github.com/lkurcak/forge)";
+
+const API: &str = "https://api.github.com/";
+
+pub struct Request<'a> {
+    pub method: &'a str,
+    /// A path of the GitHub API, like `repos/me/app`, or a whole URL.
+    pub path: &'a str,
+    pub accept: &'a str,
+    /// The `ETag` of the answer already at hand: GitHub says 304 if it still
+    /// holds, which doesn't count against the rate limit.
+    pub etag: Option<&'a str>,
+    pub body: Option<&'a Value>,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// GitHub: the network, or canned answers in tests.
+pub trait Http: Send + Sync {
+    /// Sends `request`. Any status is an answer, not an error.
+    fn send(&self, request: &Request) -> Result<Response>;
+
+    /// Sets an Actions secret.
+    fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()>;
+}
+
+/// An answer that refused a request.
+#[derive(Debug)]
+pub struct Refusal {
+    /// The method and path.
+    pub request: String,
+    pub status: u16,
+    /// What GitHub said of it.
+    pub message: String,
+}
+
+impl Refusal {
+    pub fn new(request: &Request, response: &Response) -> Self {
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        // "Validation Failed" alone doesn't say what of: `errors` does.
+        let message = body["message"]
+            .as_str()
+            .into_iter()
+            .chain(
+                body["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().or_else(|| e["message"].as_str())),
+            )
+            .collect::<Vec<_>>()
+            .join(": ");
+        Self {
+            request: format!("{} {}", request.method, request.path),
+            status: response.status,
+            message: if message.is_empty() {
+                "refused".to_owned()
+            } else {
+                message
+            },
+        }
+    }
+
+    /// The refusal behind `err`, if that's what it is.
+    pub fn of(err: &anyhow::Error) -> Option<&Self> {
+        err.downcast_ref()
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            request,
+            status,
+            message,
+        } = self;
+        write!(f, "{request}: {message} (HTTP {status})")
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Whether `err` is GitHub answering that there's no such thing.
+pub fn not_found(err: &anyhow::Error) -> bool {
+    Refusal::of(err).is_some_and(|r| r.status == 404)
+}
+
+/// Whether `err` is GitHub refusing with a message that has `text` in it.
+pub fn says(err: &anyhow::Error, text: &str) -> bool {
+    Refusal::of(err).is_some_and(|r| r.message.contains(text))
+}
+
+/// The network, signed in to GitHub with a token.
+pub struct Network {
+    agent: ureq::Agent,
+    /// Where paths are, [`API`] but for tests.
+    api: String,
+    token: String,
+}
+
+impl Network {
+    pub fn new(token: String) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .http_status_as_error(false)
+            // A renamed repo answers with a redirect, to follow signed in.
+            .redirect_auth_headers(RedirectAuthHeaders::SameHost)
+            .max_idle_connections(crate::API_WORKERS)
+            .max_idle_connections_per_host(crate::API_WORKERS)
+            .user_agent(USER_AGENT)
+            .build()
+            .into();
+        Self {
+            agent,
+            api: API.to_owned(),
+            token,
+        }
+    }
+}
+
+impl Http for Network {
+    fn send(&self, request: &Request) -> Result<Response> {
+        let what = || format!("{} {}", request.method, request.path);
+        let mut builder = http::Request::builder()
+            .method(request.method)
+            .header("Accept", request.accept);
+        if request.path.contains("://") {
+            builder = builder.uri(request.path);
+        } else {
+            builder = builder
+                .uri(format!("{}{}", self.api, escape(request.path)))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        }
+        if let Some(etag) = request.etag {
+            builder = builder.header("If-None-Match", etag);
+        }
+        let response = match (request.body, request.method) {
+            (Some(body), _) => {
+                let builder = builder.header("Content-Type", "application/json");
+                self.agent.run(builder.body(serde_json::to_vec(body)?)?)
+            }
+            (None, "GET" | "DELETE") => self.agent.run(builder.body(())?),
+            // Without a length, GitHub refuses a PUT.
+            (None, _) => self.agent.run(builder.body(Vec::new())?),
+        };
+        let mut response = response.with_context(what)?;
+        Ok(Response {
+            status: response.status().as_u16(),
+            etag: response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            body: response
+                .body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+                .with_context(what)?,
+        })
+    }
+
+    /// Through gh, which encrypts it for the repo.
+    fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()> {
+        let mut child = Command::new("gh")
+            .args(["secret", "set", name, "--repo", repo])
+            .env("GH_TOKEN", &self.token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("running gh")?;
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(value)?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!(
+                "setting secret {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `path` with what a URL can't hold percent-encoded, like the space in an
+/// environment's name. What's encoded already stays as it is.
+fn escape(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() && !b"\"<>\\^`{|}#".contains(&byte) {
+            escaped.push(char::from(byte));
+        } else {
+            write!(escaped, "%{byte:02X}").expect("writing to a String");
+        }
+    }
+    escaped
+}
+
+/// A GitHub for tests: canned answers, and a record of what was asked.
+#[cfg(test)]
+pub mod fake {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    use super::{Http, Request, Response};
+    use crate::gh::Gh;
+
+    #[derive(Default)]
+    pub struct Fake {
+        /// Status and body by method and path.
+        answers: Mutex<BTreeMap<String, (u16, Vec<u8>)>>,
+        /// Every request, writes with their body.
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        /// A GitHub answering GETs of these paths with these bodies. Any
+        /// other GET is a 404, and every write works.
+        pub fn new(gets: &[(&str, Value)]) -> Arc<Self> {
+            let fake = Arc::new(Self::default());
+            for (path, body) in gets {
+                fake.answer("GET", path, 200, body);
+            }
+            fake
+        }
+
+        pub fn answer(&self, method: &str, path: &str, status: u16, body: &Value) {
+            self.put(method, path, status, body.to_string().into_bytes());
+        }
+
+        /// Refuses a request, saying `message`.
+        pub fn refuse(&self, method: &str, path: &str, status: u16, message: &str) {
+            self.answer(method, path, status, &json!({ "message": message }));
+        }
+
+        /// Gives `repo`'s default branch these files.
+        pub fn files(&self, repo: &str, files: &[(&str, &str)]) {
+            let mut tree = Vec::new();
+            for (path, text) in files {
+                for (i, _) in path.match_indices('/') {
+                    tree.push(json!({ "path": path[..i], "mode": "040000", "sha": "d" }));
+                }
+                let sha = format!("{}-{}", path.replace('/', "-"), text.len());
+                tree.push(json!({ "path": path, "mode": "100644", "sha": sha }));
+                let blob = format!("repos/{repo}/git/blobs/{sha}");
+                self.put("GET", &blob, 200, (*text).into());
+            }
+            self.answer(
+                "GET",
+                &format!("repos/{repo}/git/trees/HEAD?recursive=1"),
+                200,
+                &json!({ "tree": tree, "truncated": false }),
+            );
+        }
+
+        fn put(&self, method: &str, path: &str, status: u16, body: Vec<u8>) {
+            let key = format!("{method} {path}");
+            self.answers.lock().unwrap().insert(key, (status, body));
+        }
+
+        /// Takes the requests made since the last time.
+        pub fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+
+        /// Takes the requests made since the last time, and gives the writes.
+        pub fn written(&self) -> Vec<String> {
+            let mut asked = self.asked();
+            asked.retain(|a| !a.starts_with("GET "));
+            asked
+        }
+
+        pub fn gh(self: &Arc<Self>) -> Gh {
+            Gh::with(Box::new(Arc::clone(self)), None)
+        }
+    }
+
+    impl Http for Arc<Fake> {
+        fn send(&self, request: &Request) -> Result<Response> {
+            let key = format!("{} {}", request.method, request.path);
+            let body = request.body.map(|body| format!(" {body}"));
+            let asked = format!("{key}{}", body.unwrap_or_default());
+            self.asked.lock().unwrap().push(asked);
+            let answers = self.answers.lock().unwrap();
+            let (status, body) = match answers.get(&key) {
+                Some(answer) => answer.clone(),
+                None if request.method == "GET" => (404, br#"{"message": "Not Found"}"#.to_vec()),
+                None => (204, Vec::new()),
+            };
+            drop(answers);
+            let etag = (status == 200).then(|| format!("\"{}\"", String::from_utf8_lossy(&body)));
+            if etag.is_some() && etag.as_deref() == request.etag {
+                return Ok(Response {
+                    status: 304,
+                    etag,
+                    body: Vec::new(),
+                });
+            }
+            Ok(Response { status, etag, body })
+        }
+
+        fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()> {
+            let value = String::from_utf8_lossy(value);
+            let secret = format!("SECRET {repo} {name}={value:?}");
+            self.asked.lock().unwrap().push(secret);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers one request with `response`, and gives what was asked.
+    fn exchange(response: &'static str, ask: impl FnOnce(&str)) -> String {
+        use std::io::Read as _;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let (mut text, mut buffer) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                text.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(text).unwrap().to_ascii_lowercase()
+        });
+        ask(&url);
+        asked.join().unwrap()
+    }
+
+    fn send(api: &str, method: &str, path: &str, etag: Option<&str>) -> Response {
+        let mut network = Network::new("s3cret".to_owned());
+        api.clone_into(&mut network.api);
+        network
+            .send(&Request {
+                method,
+                path,
+                accept: "application/json",
+                etag,
+                body: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn asks_github_signed_in_and_whether_an_answer_holds() {
+        let asked = exchange("HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\n\r\n", |api| {
+            let response = send(api, "GET", "repos/me/app", Some("\"1\""));
+            assert_eq!((response.status, response.body.len()), (304, 0));
+            assert_eq!(response.etag.as_deref(), Some("\"1\""));
+        });
+        assert!(
+            asked.starts_with("get /repos/me/app http/1.1\r\n"),
+            "{asked}"
+        );
+        assert!(
+            asked.contains("authorization: bearer s3cret\r\n"),
+            "{asked}"
+        );
+        assert!(asked.contains("if-none-match: \"1\"\r\n"), "{asked}");
+    }
+
+    #[test]
+    fn a_put_of_nothing_says_so() {
+        // GitHub refuses one without a length.
+        let asked = exchange("HTTP/1.1 204 No Content\r\n\r\n", |api| {
+            assert_eq!(send(api, "PUT", "alerts", None).status, 204);
+        });
+        assert!(asked.contains("content-length: 0\r\n"), "{asked}");
+    }
+
+    #[test]
+    fn the_token_goes_to_github_alone() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let asked = exchange(response, |url| {
+            let response = send("http://unused/", "GET", &format!("{url}crates/a"), None);
+            assert_eq!(response.body, b"{}");
+        });
+        assert!(asked.starts_with("get /crates/a "), "{asked}");
+        assert!(!asked.contains("authorization"), "{asked}");
+        assert!(!asked.contains("s3cret"), "{asked}");
+    }
+
+    fn refusal(status: u16, body: &str) -> anyhow::Error {
+        let request = Request {
+            method: "POST",
+            path: "repos/me/app/pulls",
+            accept: "",
+            etag: None,
+            body: None,
+        };
+        let response = Response {
+            status,
+            etag: None,
+            body: body.into(),
+        };
+        Refusal::new(&request, &response).into()
+    }
+
+    #[test]
+    fn refusals_say_what_github_said() {
+        let err = refusal(
+            422,
+            r#"{"message": "Validation Failed", "errors": [{"message": "No commits between main and x"}]}"#,
+        );
+        assert_eq!(
+            err.to_string(),
+            "POST repos/me/app/pulls: Validation Failed: No commits between main and x (HTTP 422)"
+        );
+        assert!(says(&err, "No commits between"));
+        assert!(!not_found(&err));
+
+        let html = refusal(502, "<html>").context("opening the PR");
+        assert_eq!(
+            format!("{html:#}"),
+            "opening the PR: POST repos/me/app/pulls: refused (HTTP 502)"
+        );
+    }
+
+    #[test]
+    fn knows_a_refusal_through_its_context() {
+        let err = refusal(404, r#"{"message": "Not Found"}"#).context("reading the release");
+        assert!(not_found(&err));
+        assert!(!not_found(&anyhow::anyhow!("Not Found (HTTP 404)")));
+    }
+
+    #[test]
+    fn escapes_what_a_url_cant_hold() {
+        assert_eq!(
+            escape("repos/me/app/environments/my env"),
+            "repos/me/app/environments/my%20env"
+        );
+        let query = "search/issues?q=user:me+-label:%22a+b%22&page=1";
+        assert_eq!(escape(query), query);
+    }
+}

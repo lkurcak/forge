@@ -3,13 +3,12 @@
 //! These only report: fixing them means cutting a new release, or merging the
 //! PRs a release opened.
 
-use std::process::Command;
-
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::cargo::Workspace;
 use crate::gh::Gh;
+use crate::http::not_found;
 use crate::manifest::{Needs, Repo};
 
 /// The repo holding the Homebrew formulas, under the manifest's owner.
@@ -29,16 +28,12 @@ pub struct Findings {
 pub fn check(gh: &Gh, owner: &str, repo: &Repo, needs: &Needs) -> Result<Findings> {
     let base = format!("repos/{owner}/{}", repo.name);
     let mut findings = Findings::default();
-    let release = match gh.get(&format!("{base}/releases/latest")) {
-        Ok(release) => release,
-        // Nothing published yet: only worth mentioning if binaries are expected.
-        Err(err) if err.to_string().contains("(HTTP 404)") => {
-            if !needs.release_targets.is_empty() {
-                findings.problems.push("release: none published yet".into());
-            }
-            return Ok(findings);
+    let Some(release) = latest(gh, &base)? else {
+        // Only worth mentioning if binaries are expected.
+        if !needs.release_targets.is_empty() {
+            findings.problems.push("release: none published yet".into());
         }
-        Err(err) => return Err(err),
+        return Ok(findings);
     };
 
     let tag = release["tag_name"].as_str().unwrap_or_default();
@@ -88,7 +83,7 @@ pub fn check(gh: &Gh, owner: &str, repo: &Repo, needs: &Needs) -> Result<Finding
     let has = |tag: &str| needs.tags.iter().any(|t| t == tag);
     if has("crates-io") {
         for name in published_crates(gh, &format!("{owner}/{}", repo.name))? {
-            crates_io(&name, version, &mut findings)?;
+            crates_io(gh, &name, version, &mut findings)?;
         }
     }
     if has("homebrew") {
@@ -98,6 +93,20 @@ pub fn check(gh: &Gh, owner: &str, repo: &Repo, needs: &Needs) -> Result<Finding
         winget(gh, owner, &repo.name, version, &mut findings)?;
     }
     Ok(findings)
+}
+
+/// The latest release, if one is published. Most repos have none, which the
+/// list says in an answer that can be cached, unlike `latest`'s 404.
+fn latest(gh: &Gh, base: &str) -> Result<Option<Value>> {
+    let any = gh.get(&format!("{base}/releases?per_page=1"))?;
+    if any.as_array().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    match gh.get(&format!("{base}/releases/latest")) {
+        // The list has drafts too.
+        Err(err) if not_found(&err) => Ok(None),
+        release => release.map(Some),
+    }
 }
 
 /// The crates the repo publishes: its package and workspace members, minus
@@ -125,22 +134,12 @@ fn published_crates(gh: &Gh, repo: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn crates_io(name: &str, version: &str, findings: &mut Findings) -> Result<()> {
+fn crates_io(gh: &Gh, name: &str, version: &str, findings: &mut Findings) -> Result<()> {
     let url = format!("https://crates.io/api/v1/crates/{name}");
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--user-agent",
-            "forge (github.com/lkurcak/forge)",
-            &url,
-        ])
-        .output()
-        .context("running curl")?;
-    if !out.status.success() {
-        bail!("GET {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let info: Value =
-        serde_json::from_slice(&out.stdout).with_context(|| format!("GET {url}: not JSON"))?;
+    let info = match gh.get(&url) {
+        Err(err) if not_found(&err) => Value::Null,
+        info => info?,
+    };
     match info["crate"]["max_version"].as_str() {
         None => findings
             .problems
@@ -177,13 +176,12 @@ fn homebrew(
         return Ok(());
     }
     let title = format!("chore({name}): update to {version}");
-    let legacy_title = format!("{name} {version}");
     let pr = gh
         .get(&format!("repos/{tap}/pulls?state=open&per_page=100"))?
         .as_array()
         .into_iter()
         .flatten()
-        .find(|pr| pr["title"] == title.as_str() || pr["title"] == legacy_title.as_str())
+        .find(|pr| pr["title"] == title.as_str())
         .and_then(|pr| pr["number"].as_u64());
     match pr {
         Some(n) => findings
@@ -213,7 +211,7 @@ fn winget(gh: &Gh, owner: &str, name: &str, version: &str, findings: &mut Findin
             .flatten()
             .filter_map(|e| e["name"].as_str().map(str::to_owned))
             .collect(),
-        Err(err) if err.to_string().contains("(HTTP 404)") => Vec::new(),
+        Err(err) if not_found(&err) => Vec::new(),
         Err(err) => return Err(err),
     };
     if versions.iter().any(|v| v == version) {
@@ -273,7 +271,173 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::http::fake::Fake;
+
+    const FORMULA: &str = "Formula/app.rb";
+
+    /// What `check` finds after `f`: problems, then what's pending.
+    fn found(f: impl FnOnce(&mut Findings) -> Result<()>) -> (Vec<String>, Vec<String>) {
+        let mut findings = Findings::default();
+        f(&mut findings).unwrap();
+        (findings.problems, findings.pending)
+    }
+
+    const NOTHING: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+
+    #[test]
+    fn the_latest_release_is_tagged_built_and_on_the_default_branch() {
+        let dir = std::env::temp_dir().join(format!("forge-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forge.toml");
+        let text = "owner = \"me\"\nrelease_tag_prefix = \"v\"\n[repos.app]\n";
+        std::fs::write(&path, text).unwrap();
+        let manifest = crate::manifest::Manifest::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let needs = Needs {
+            release_targets: vec!["x86_64-*".to_owned(), "aarch64-apple-darwin".to_owned()],
+            tags: vec!["crates-io".to_owned()],
+            ..Needs::default()
+        };
+
+        let fake = Fake::new(&[("repos/me/app/releases?per_page=1", json!([]))]);
+        let problems = || {
+            check(&fake.gh(), "me", &manifest.repos[0], &needs)
+                .unwrap()
+                .problems
+        };
+        let none = ["release: none published yet"];
+        assert_eq!(problems(), none);
+        assert_eq!(fake.asked(), ["GET repos/me/app/releases?per_page=1"]);
+        // A draft is listed, but isn't the latest.
+        let some = json!([{ "tag_name": "v1.2.0" }]);
+        fake.answer("GET", "repos/me/app/releases?per_page=1", 200, &some);
+        assert_eq!(problems(), none);
+
+        let release = |tag: &str, status: &str, assets: &[&str]| {
+            let assets: Vec<Value> = assets.iter().map(|a| json!({ "name": a })).collect();
+            let latest = json!({ "tag_name": tag, "assets": assets });
+            fake.answer("GET", "repos/me/app/releases/latest", 200, &latest);
+            let compare = format!("repos/me/app/compare/HEAD...{tag}?per_page=1");
+            fake.answer("GET", &compare, 200, &json!({ "status": status }));
+        };
+        release("1.2.0", "diverged", &["app-1.2.0-x86_64-linux.tar.gz"]);
+        assert_eq!(
+            problems(),
+            [
+                "release 1.2.0: tag should look like vX.Y.Z",
+                "release 1.2.0: tag isn't on the default branch",
+                "release 1.2.0: no archive for aarch64-apple-darwin",
+            ]
+        );
+
+        // Then the crates it publishes, but the one that says it doesn't.
+        fake.files(
+            "me/app",
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]"),
+                ("crates/a/Cargo.toml", "[package]\nname = \"a\""),
+                (
+                    "crates/b/Cargo.toml",
+                    "[package]\nname = \"b\"\npublish = false",
+                ),
+            ],
+        );
+        let archives = [
+            "app-v1.2.0-x86_64-pc-windows-msvc.zip",
+            "app-v1.2.0-aarch64-apple-darwin.tar.gz",
+        ];
+        release("v1.2.0", "behind", &archives);
+        assert_eq!(problems(), ["crates.io a: not published"]);
+    }
+
+    #[test]
+    fn crates_io_has_the_release() {
+        let url = "https://crates.io/api/v1/crates/app";
+        let fake = Fake::new(&[(url, json!({ "crate": { "max_version": "1.2.0" } }))]);
+        let check = |name: &str, version: &str| {
+            found(|findings| crates_io(&fake.gh(), name, version, findings))
+        };
+        assert_eq!(check("app", "1.2.0"), NOTHING);
+        assert_eq!(
+            check("app", "1.3.0").0,
+            ["crates.io app: has 1.2.0, latest release is 1.3.0"]
+        );
+        assert_eq!(
+            check("other", "1.3.0").0,
+            ["crates.io other: not published"]
+        );
+    }
+
+    #[test]
+    fn every_url_of_the_formula_names_the_release() {
+        let fake = Fake::new(&[]);
+        let check = || found(|findings| homebrew(&fake.gh(), "me", "app", "1.2.0", findings));
+        assert_eq!(
+            check().0,
+            ["homebrew: no Formula/app.rb in me/homebrew-tap"]
+        );
+
+        let formula = |mac: &str, linux: &str| {
+            let text =
+                format!("  url \"https://x/{mac}/mac\"\n    url \"https://x/{linux}/linux\"\n");
+            fake.files("me/homebrew-tap", &[(FORMULA, &text)]);
+        };
+        formula("v1.2.0", "v1.2.0");
+        assert_eq!(check(), NOTHING);
+        formula("v1.2.0", "v1.1.10");
+        let pulls = "repos/me/homebrew-tap/pulls?state=open&per_page=100";
+        fake.answer("GET", pulls, 200, &json!([]));
+        assert_eq!(
+            check().0,
+            ["homebrew: formula isn't at 1.2.0, and no PR bumps it"]
+        );
+        let pr = json!([{ "number": 7, "title": "chore(app): update to 1.2.0" }]);
+        fake.answer("GET", pulls, 200, &pr);
+        assert_eq!(check().1, ["homebrew: 1.2.0 waiting in me/homebrew-tap#7"]);
+    }
+
+    #[test]
+    fn winget_has_the_release_or_a_pr_for_it() {
+        let fake = Fake::new(&[]);
+        let search =
+            "search/issues?q=repo:microsoft/winget-pkgs+is:pr+is:open+in:title+me.app+1.2.0";
+        fake.answer("GET", search, 200, &json!({ "items": [] }));
+        let check = || found(|findings| winget(&fake.gh(), "me", "app", "1.2.0", findings));
+        assert_eq!(
+            check().0,
+            ["winget: me.app isn't in winget-pkgs; submit the first version with komac"]
+        );
+        let dir = "repos/microsoft/winget-pkgs/contents/manifests/m/me/app";
+        fake.answer("GET", dir, 200, &json!([{ "name": "1.1.0" }]));
+        assert_eq!(
+            check().0,
+            ["winget: has 1.1.0, latest release is 1.2.0, and no PR adds it"]
+        );
+        // A title that only starts like it is another release's.
+        let pr = |title: &str| json!({ "items": [{ "number": 9, "title": title }] });
+        fake.answer(
+            "GET",
+            search,
+            200,
+            &pr("New version: me.app version 1.2.0-rc1"),
+        );
+        assert_eq!(check().0.len(), 1);
+        fake.answer("GET", search, 200, &pr("New version: me.app version 1.2.0"));
+        assert_eq!(
+            check().1,
+            ["winget: 1.2.0 waiting in microsoft/winget-pkgs#9"]
+        );
+        fake.answer(
+            "GET",
+            dir,
+            200,
+            &json!([{ "name": "1.1.0" }, { "name": "1.2.0" }]),
+        );
+        assert_eq!(check(), NOTHING);
+    }
 
     #[test]
     fn versions() {

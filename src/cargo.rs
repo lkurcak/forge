@@ -47,14 +47,14 @@ impl Workspace {
             .filter_map(Value::as_str);
         for member in members {
             let dirs = match member.strip_suffix("/*") {
-                Some(parent) => gh
-                    .get(&format!("repos/{repo}/contents/{parent}"))?
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e["type"] == "dir")
-                    .filter_map(|e| e["path"].as_str().map(str::to_owned))
-                    .collect(),
+                Some(parent) => {
+                    let parent = parent.trim_start_matches("./");
+                    gh.subdirs(repo, parent)?
+                        .with_context(|| format!("{repo} has no {parent}, named in Cargo.toml"))?
+                        .iter()
+                        .map(|name| format!("{parent}/{name}"))
+                        .collect()
+                }
                 None => vec![member.to_owned()],
             };
             for dir in dirs {

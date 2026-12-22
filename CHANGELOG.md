@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
 ### Added
 
 - `rust-ci.yml`'s `unit-tests` input, `everywhere` by default: with
@@ -24,6 +26,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   touched in it. For t-lang's `compiled`, which has the C compiler make a program
   of each of about 1,400 programs' C, most of it the same as the run
   before: the C compiler was half of its time.
+
+### Changed
+
+- forge makes its API requests itself, where it started a `gh` for each,
+  and keeps the answers in its cache directory, so that GitHub only has to
+  say whether they still hold, which doesn't count against the rate limit.
+  Files are read through one listing per repo, and none is asked for that
+  isn't there. For 43 repos, `forge check` took 49 seconds and 871
+  requests that counted; now a second run takes 14 seconds, and only what
+  changed or GitHub refuses counts. `gh` is still needed, for its token,
+  secrets and auto-merge.
+- `forge check` no longer runs `curl` to look at crates.io.
+- Whether Dependabot alerts are on is read by asking for them, so it no
+  longer takes a token that can administer the repo.
+
+### Removed
+
+- A Homebrew formula PR titled `NAME VERSION`, as they were until October,
+  no longer counts as a release on its way: only `chore(NAME): update to
+  VERSION` does.
 
 ### Security
 
@@ -350,7 +372,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/lkurcak/forge/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/lkurcak/forge/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/lkurcak/forge/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/lkurcak/forge/compare/v0.11.1...v0.12.0

@@ -57,6 +57,7 @@ pub fn run(repos: &[&Repo], named: bool) -> Result<ExitCode> {
     let progress = Progress::new(&sites.iter().map(|(name, _)| *name).collect::<Vec<_>>());
     let mut failed = false;
     crate::in_parallel(
+        crate::WORKERS,
         &sites,
         |i, (_, site)| {
             progress.start(i);
