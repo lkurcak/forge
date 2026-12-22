@@ -62,7 +62,9 @@ input on, running `forge apply`, and cutting a release.
 6. **First winget version only:** the release's winget job skips with a warning, because
    the action can only update existing packages. Run `scripts/winget-new.sh REPO`, review
    the manifests it prints, then `scripts/winget-new.sh REPO --submit`. A moderator reviews
-   the PR, usually within a day; every later release goes through on its own. Add
+   the PR, usually within a day; every later release goes through on its own. On
+   microsoft/winget-pkgs, commits and comments leave out the `Co-Authored-By: Claude` and
+   `Claude-Session` lines, and prose there says "git" in lower case. Add
    `winget install lkurcak.REPO` to the repo's README once it's merged.
 7. **Confirm** with `forge check REPO`: only `pending` lines (PRs under review) may remain.
 
