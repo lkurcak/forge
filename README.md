@@ -218,10 +218,11 @@ moves along with compatible changes:
   commit as the build arg `GIT_COMMIT`: a Dockerfile can declare
   `ARG GIT_COMMIT` in its last stage and pass it on as an `ENV`, so the
   app's health check can report it without making earlier layers miss the
-  cache. With `light: true`, for repos whose Actions minutes are billed (private ones), it's a sanity check: one
-  Linux job on pull requests (fmt, clippy and, unless `tests: false`, the
-  tests), and on pushes only the image, for linux/amd64 unless
-  `arm64: true`. Pull requests from `forge deps` skip even that one job.
+  cache. With `light: true`, for repos whose Actions minutes are billed
+  (private ones), it's a sanity check: one Linux job on pull requests (fmt,
+  clippy and, unless `tests: false`, the tests), and on pushes only the
+  image, for linux/amd64 unless `arm64: true`. Pull requests from `forge deps`
+  skip even that one job.
   A pull request or push that changes nothing but `BACKLOG.md`, `backlog/`,
   `CLAUDE.md` and `PROJECT.md`, which no check reads, skips the checks, and
   `ci / ok` passes: a backlog edit merges in about a minute. A push that
