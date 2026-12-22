@@ -67,9 +67,10 @@ jobs:
         run: |
           # Prints checked=false when every path the change touches is
           # untested, and checked=true otherwise: on another event, on a push
-          # of more than one commit, on an empty diff, or when it can't tell.
-          # Not -e: a failure to tell is checked=true. The same in rust-ci.yml
-          # (twice) and t-ci.yml, which a test of forge's checks.
+          # from a commit the checkout lacks (one of more than one commit), on
+          # an empty diff, or when it can't tell. Not -e: a failure to tell is
+          # checked=true. The same in rust-ci.yml (three times) and t-ci.yml,
+          # which a test of forge's checks.
           set +e -uo pipefail
           list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)
           set -f
@@ -95,10 +96,7 @@ jobs:
             local base files f
             case "$GITHUB_EVENT_NAME" in
               pull_request) base=HEAD^1 ;;
-              push)
-                base=$(git rev-parse -q --verify 'HEAD^') || return 1
-                [[ "$base" == "$BEFORE" ]] || return 1
-                ;;
+              push) base=$(git rev-parse -q --verify "$BEFORE^{commit}") || return 1 ;;
               *) return 1 ;;
             esac
             files=$(git diff --no-renames --name-only "$base" HEAD) || return 1
@@ -111,7 +109,7 @@ jobs:
             done <<<"$files"
           }
           if only_untested; then
-            echo "Only untested paths changed, so the checks are skipped"
+            echo "Only untested paths changed"
             echo "checked=false" >>"$GITHUB_OUTPUT"
           else
             echo "checked=true" >>"$GITHUB_OUTPUT"

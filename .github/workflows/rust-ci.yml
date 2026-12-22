@@ -128,11 +128,12 @@ name: Rust CI
 # containers don't have to grant packages: write; every other job keeps
 # contents: read for itself.
 #
-# Each push to the default branch publishes the image as latest. When
-# Cargo.toml has a version the registry doesn't have yet, that push is the
-# release, and the image is tagged X.Y.Z and X.Y too. Tags build nothing:
-# a release builds once, on the default branch, whose build cache every
-# later run can read (a tag's run can't leave one anyone reads).
+# Each push to the default branch publishes the image as latest, unless it
+# changes only paths no check reads (see below). When Cargo.toml has a
+# version the registry doesn't have yet, that push is the release, and the
+# image is tagged X.Y.Z and X.Y too. Tags build nothing: a release builds
+# once, on the default branch, whose build cache every later run can read (a
+# tag's run can't leave one anyone reads).
 #
 # Where Actions minutes are billed (private repos), `light: true` keeps CI to
 # a sanity check and leaves the rest to the machine the work is done on:
@@ -178,7 +179,18 @@ name: Rust CI
 # reports `ci / ok`, so the ruleset would keep the pull request waiting.
 # What it can't tell runs everything: scheduled and manual runs, a push of
 # more than one commit, a rename (its old path counts too), a path git
-# quotes, a failure to tell. Images are built as before.
+# quotes, a failure to tell.
+#
+# Such a push publishes no image either: it would be the last one again,
+# under a new digest, and whatever follows `latest` would restart for
+# nothing. The push is compared to the commit `latest` was built from, not to
+# the push before, whose run it may have cancelled: an image left unpublished
+# is built by the next push, whatever that one changes. So what an app says
+# it was built from (GIT_COMMIT) is the last commit that changed it, not
+# always the default branch's last. With a container, `untested` can't name
+# a path the Dockerfile takes into the image. To build the same commit
+# again, for a newer base image say, run its push's run again. Pull requests
+# build their images as before.
 #
 # Image layers are cached between runs, so the Dockerfile compiles the
 # dependencies in a layer of their own with cargo-chef (forge's `container`
@@ -267,10 +279,11 @@ on:
         default: false
       untested:
         description: >-
-          Paths no check reads, besides BACKLOG.md, backlog/, CLAUDE.md and
-          PROJECT.md, separated by spaces: a file, or a directory ending in
-          /. A pull request or push changing only such paths skips the
-          checks, and `ok` passes. See the header.
+          Paths no check reads, nor the container image, besides BACKLOG.md,
+          backlog/, CLAUDE.md and PROJECT.md, separated by spaces: a file, or
+          a directory ending in /. A pull request or push changing only such
+          paths skips the checks, and `ok` passes; a push publishes no image.
+          See the header.
         type: string
         default: ""
       slow-tests:
@@ -371,9 +384,10 @@ jobs:
         run: |
           # Prints checked=false when every path the change touches is
           # untested, and checked=true otherwise: on another event, on a push
-          # of more than one commit, on an empty diff, or when it can't tell.
-          # Not -e: a failure to tell is checked=true. The same in rust-ci.yml
-          # (twice) and t-ci.yml, which a test of forge's checks.
+          # from a commit the checkout lacks (one of more than one commit), on
+          # an empty diff, or when it can't tell. Not -e: a failure to tell is
+          # checked=true. The same in rust-ci.yml (three times) and t-ci.yml,
+          # which a test of forge's checks.
           set +e -uo pipefail
           list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)
           set -f
@@ -399,10 +413,7 @@ jobs:
             local base files f
             case "$GITHUB_EVENT_NAME" in
               pull_request) base=HEAD^1 ;;
-              push)
-                base=$(git rev-parse -q --verify 'HEAD^') || return 1
-                [[ "$base" == "$BEFORE" ]] || return 1
-                ;;
+              push) base=$(git rev-parse -q --verify "$BEFORE^{commit}") || return 1 ;;
               *) return 1 ;;
             esac
             files=$(git diff --no-renames --name-only "$base" HEAD) || return 1
@@ -415,7 +426,7 @@ jobs:
             done <<<"$files"
           }
           if only_untested; then
-            echo "Only untested paths changed, so the checks are skipped"
+            echo "Only untested paths changed"
             echo "checked=false" >>"$GITHUB_OUTPUT"
           else
             echo "checked=true" >>"$GITHUB_OUTPUT"
@@ -940,10 +951,84 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # What a push is compared to is the image it would replace, by the
+      # commit its label names (from metadata-action), not the push before:
+      # that one's run may have published nothing, as this one's cancels it.
+      - if: env.PUSH == 'true'
+        id: published
+        name: What was latest built from?
+        run: |
+          # Prints no commit when there's no such image yet or it can't tell,
+          # and then the image is built.
+          commit=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Image}}' \
+            | jq -r '[.. | objects | .["org.opencontainers.image.revision"]? // empty]
+                | unique | if length == 1 then .[0] else empty end') || commit=
+          if [[ "$commit" =~ ^[0-9a-f]{40}$ ]] && git fetch -q --depth=1 origin "$commit"; then
+            echo "latest was built from $commit"
+            echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          else
+            echo "Can't tell what latest was built from, if there is one"
+          fi
+      - if: env.PUSH == 'true'
+        id: changes
+        name: Does it change the image?
+        env:
+          UNTESTED: ${{ inputs.untested }}
+          BEFORE: ${{ steps.published.outputs.commit }}
+        run: |
+          # Prints checked=false when every path the change touches is
+          # untested, and checked=true otherwise: on another event, on a push
+          # from a commit the checkout lacks (one of more than one commit), on
+          # an empty diff, or when it can't tell. Not -e: a failure to tell is
+          # checked=true. The same in rust-ci.yml (three times) and t-ci.yml,
+          # which a test of forge's checks.
+          set +e -uo pipefail
+          list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)
+          set -f
+          for p in $UNTESTED; do
+            if [[ ! "$p" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?$ ]]; then
+              echo "::error::untested: not a path of the repo: $p"
+              exit 1
+            fi
+            list+=("$p")
+          done
+          set +f
+          listed() {
+            local p
+            for p in "${list[@]}"; do
+              case "$p" in
+                */) [[ "$1" == "$p"* ]] && return 0 ;;
+                *) [[ "$1" == "$p" ]] && return 0 ;;
+              esac
+            done
+            return 1
+          }
+          only_untested() {
+            local base files f
+            case "$GITHUB_EVENT_NAME" in
+              pull_request) base=HEAD^1 ;;
+              push) base=$(git rev-parse -q --verify "$BEFORE^{commit}") || return 1 ;;
+              *) return 1 ;;
+            esac
+            files=$(git diff --no-renames --name-only "$base" HEAD) || return 1
+            [[ -n "$files" ]] || return 1
+            while IFS= read -r f; do
+              if ! listed "$f"; then
+                echo "Checked: $f"
+                return 1
+              fi
+            done <<<"$files"
+          }
+          if only_untested; then
+            echo "Only untested paths changed"
+            echo "checked=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "checked=true" >>"$GITHUB_OUTPUT"
+          fi
       # A version Cargo.toml has and the registry doesn't is a release. Same
       # rule as rust-release.yml: every crate that gets published shares the
       # version (all of them, if none is published).
-      - if: env.PUSH == 'true' && env.ALONE == 'true'
+      - if: env.PUSH == 'true' && env.ALONE == 'true' && steps.changes.outputs.checked != 'false'
         name: Is this a release?
         id: release
         run: |
@@ -957,7 +1042,8 @@ jobs:
             echo "Releasing $version"
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
-      - id: metadata
+      - if: steps.changes.outputs.checked != 'false'
+        id: metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
@@ -965,11 +1051,13 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}},value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }}
-      - id: arch
+      - if: steps.changes.outputs.checked != 'false'
+        id: arch
         run: echo "arch=${PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
         env:
           PLATFORM: ${{ matrix.platform }}
-      - id: build
+      - if: steps.changes.outputs.checked != 'false'
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -987,14 +1075,14 @@ jobs:
           cache-to: >-
             ${{ !matrix.buildkit
             && format('type=gha,mode=max,scope=container-{0}', steps.arch.outputs.arch) || '' }}
-      - if: env.PUSH == 'true' && env.ALONE != 'true'
+      - if: env.PUSH == 'true' && env.ALONE != 'true' && steps.changes.outputs.checked != 'false'
         name: Export digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
-      - if: env.PUSH == 'true' && env.ALONE != 'true'
+      - if: env.PUSH == 'true' && env.ALONE != 'true' && steps.changes.outputs.checked != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ steps.arch.outputs.arch }}
@@ -1015,11 +1103,30 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Each platform's job tells by itself whether the push changes the
+      # image: neither built it when it doesn't, and one alone only if the
+      # other couldn't tell. `latest` then stays as it was, and the next push
+      # is compared to that.
+      - id: digests
+        name: Were the images built?
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          count=$(find "$RUNNER_TEMP/digests" -type f | wc -l)
+          case "$count" in
+            0) echo "This push doesn't change the image" ;;
+            2) echo "built=true" >>"$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::$count of 2 platforms built an image: run every job again"
+              exit 1
+              ;;
+          esac
+      - if: steps.digests.outputs.built == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver: ${{ vars.FORGE_BUILDKIT && 'remote' || 'docker-container' }}
           endpoint: ${{ vars.FORGE_BUILDKIT }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - if: steps.digests.outputs.built == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1027,7 +1134,8 @@ jobs:
       # A version Cargo.toml has and the registry doesn't is a release. Same
       # rule as rust-release.yml: every crate that gets published shares the
       # version (all of them, if none is published).
-      - name: Is this a release?
+      - if: steps.digests.outputs.built == 'true'
+        name: Is this a release?
         id: release
         run: |
           version=$(RUSTUP_TOOLCHAIN=stable cargo metadata --no-deps --format-version 1 \
@@ -1040,7 +1148,8 @@ jobs:
             echo "Releasing $version"
             echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
-      - id: metadata
+      - if: steps.digests.outputs.built == 'true'
+        id: metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
@@ -1048,7 +1157,8 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}},value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }}
-      - name: Tag the images as one
+      - if: steps.digests.outputs.built == 'true'
+        name: Tag the images as one
         working-directory: ${{ runner.temp }}/digests
         env:
           TAGS: ${{ steps.metadata.outputs.tags }}
@@ -1100,9 +1210,10 @@ jobs:
         run: |
           # Prints checked=false when every path the change touches is
           # untested, and checked=true otherwise: on another event, on a push
-          # of more than one commit, on an empty diff, or when it can't tell.
-          # Not -e: a failure to tell is checked=true. The same in rust-ci.yml
-          # (twice) and t-ci.yml, which a test of forge's checks.
+          # from a commit the checkout lacks (one of more than one commit), on
+          # an empty diff, or when it can't tell. Not -e: a failure to tell is
+          # checked=true. The same in rust-ci.yml (three times) and t-ci.yml,
+          # which a test of forge's checks.
           set +e -uo pipefail
           list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)
           set -f
@@ -1128,10 +1239,7 @@ jobs:
             local base files f
             case "$GITHUB_EVENT_NAME" in
               pull_request) base=HEAD^1 ;;
-              push)
-                base=$(git rev-parse -q --verify 'HEAD^') || return 1
-                [[ "$base" == "$BEFORE" ]] || return 1
-                ;;
+              push) base=$(git rev-parse -q --verify "$BEFORE^{commit}") || return 1 ;;
               *) return 1 ;;
             esac
             files=$(git diff --no-renames --name-only "$base" HEAD) || return 1
@@ -1144,7 +1252,7 @@ jobs:
             done <<<"$files"
           }
           if only_untested; then
-            echo "Only untested paths changed, so the checks are skipped"
+            echo "Only untested paths changed"
             echo "checked=false" >>"$GITHUB_OUTPUT"
           else
             echo "checked=true" >>"$GITHUB_OUTPUT"
