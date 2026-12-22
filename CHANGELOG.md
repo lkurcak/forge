@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `rust-release.yml` published a release without the archive of a target
+  GitHub found no runner to build, as 0.15.0's macOS one, and `rust-ci.yml`
+  would have published an image without a test it found none for: such a job
+  is cancelled, not failed. Now nothing is published; rerun the job.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

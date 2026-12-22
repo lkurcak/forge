@@ -109,7 +109,9 @@ jobs:
 
   # Every job below runs only after this one succeeded: those that run
   # when an earlier job was skipped (`!failure()`) check it explicitly, as a
-  # default-branch push skips it.
+  # default-branch push skips it. A job GitHub gives up on, finding no runner
+  # for it, is cancelled, which is neither a failure() nor cancelled() (that's
+  # the whole run), so what publishes looks for one among its needs.
   verify:
     if: github.ref_type == 'tag'
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
@@ -265,7 +267,7 @@ jobs:
 
   crates-io:
     needs: [verify, build]
-    if: ${{ inputs.crates-io && needs.verify.result == 'success' && !failure() && !cancelled() }}
+    if: ${{ inputs.crates-io && needs.verify.result == 'success' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     environment: release
     permissions:
@@ -284,7 +286,7 @@ jobs:
 
   github-release:
     needs: [verify, build, crates-io]
-    if: ${{ needs.verify.result == 'success' && !failure() && !cancelled() }}
+    if: ${{ needs.verify.result == 'success' && !failure() && !cancelled() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write
@@ -307,7 +309,7 @@ jobs:
 
   homebrew:
     needs: [verify, github-release]
-    if: ${{ inputs.homebrew && needs.verify.result == 'success' && !failure() && !cancelled() }}
+    if: ${{ inputs.homebrew && needs.github-release.result == 'success' && !failure() && !cancelled() }}
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     environment: release
     permissions:
@@ -405,7 +407,7 @@ jobs:
 
   winget:
     needs: [verify, github-release]
-    if: ${{ inputs.winget && needs.verify.result == 'success' && !failure() && !cancelled() }}
+    if: ${{ inputs.winget && needs.github-release.result == 'success' && !failure() && !cancelled() }}
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
     permissions: {}
     steps:

@@ -713,6 +713,45 @@ jobs:
         }
     }
 
+    /// A job GitHub finds no runner for is cancelled, not failed, so a job
+    /// that runs after skipped ones (`!failure()`) would run after it too.
+    #[test]
+    fn a_job_github_gave_up_on_stops_what_publishes() {
+        let mut checked = Vec::new();
+        for file in ["rust-ci.yml", "rust-release.yml", "t-ci.yml"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".github/workflows")
+                .join(file);
+            let yaml: Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            for (name, job) in yaml["jobs"].as_object().unwrap() {
+                let condition = job["if"].as_str().unwrap_or_default();
+                if !condition.contains("!failure()") {
+                    continue;
+                }
+                let needs = values(&job["needs"]);
+                let last = needs.last().unwrap();
+                assert!(
+                    condition.contains("!contains(needs.*.result, 'cancelled')")
+                        || condition.contains(&format!("needs.{last}.result == 'success'")),
+                    "{file}'s {name} runs after a cancelled job"
+                );
+                checked.push(name.clone());
+            }
+        }
+        checked.sort();
+        assert_eq!(
+            checked,
+            [
+                "container",
+                "crates-io",
+                "github-release",
+                "homebrew",
+                "winget"
+            ]
+        );
+    }
+
     /// The ruleset requires `ci / ok` alone, so a job `ok` doesn't wait for
     /// could fail and the pull request still merge.
     #[test]

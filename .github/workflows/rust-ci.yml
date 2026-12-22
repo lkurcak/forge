@@ -904,10 +904,11 @@ jobs:
   # daemon), which keeps its own layer cache instead of GitHub's. The build
   # arg GIT_COMMIT is the commit being built, for a Dockerfile that declares
   # it (ARG GIT_COMMIT) to tell the app, so its health check can say what's
-  # deployed.
+  # deployed. A job GitHub gives up on, finding no runner for it, is
+  # cancelled, which isn't a failure(): it's no reason to publish either.
   container:
     if: >-
-      ${{ !cancelled() && !failure() && inputs.container
+      ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.container
       && (!inputs.light || github.event_name == 'push')
       && (github.event_name != 'push'
       || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
