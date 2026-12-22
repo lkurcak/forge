@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of each of about 1,400 programs' C, most of it the same as the run
   before: the C compiler was half of its time.
 
+### Security
+
+- The shared workflows pin every action to a commit, which Dependabot moves,
+  not to a tag or a branch its owner can point at other code. The Rust
+  toolchain's is `dtolnay/rust-toolchain`'s `v1` with `toolchain: stable`.
+- `rust-release.yml` submits to winget-pkgs with one version of komac,
+  checked by its hash, in place of `vedantmgoyal9/winget-releaser`, which
+  installed the newest komac at each release and gave it `WINGET_PAT`, a
+  token that can write to every public repo of its owner's.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added
