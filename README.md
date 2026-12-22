@@ -378,6 +378,14 @@ from this machine and without cookies, and reports:
   `version`, and maybe a `commit`, forge prints them next to the repo, which
   tells you whether a merge has been deployed; if not, that's a warning.
 
+A health check is also where a site can say that work of its own is late: a
+sync, a backup, a digest. Have it answer JSON with a `late` list, naming what
+hasn't been done for too long and empty when all is well, and point an uptime
+monitor at it (in Gatus, `len([BODY].late) == 0`). Keep the status at 200, as
+the site still serves, and let the site decide when something is late: it
+knows how often the work runs, and one failed run isn't late yet. Leave the
+errors in the logs, since anyone can read a health check.
+
 `health = false` leaves the health check out, for a static site. Only repos
 with a `url` are checked, and forge exits 1 if a check fails; warnings
 don't. Uptime and certificate expiry are better left to an uptime monitor,
