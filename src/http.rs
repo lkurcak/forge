@@ -37,6 +37,9 @@ pub struct Request<'a> {
 pub struct Response {
     pub status: u16,
     pub etag: Option<String>,
+    /// The permissions GitHub says the request takes of a token, like
+    /// `administration=read`, where it says.
+    pub permissions: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -50,14 +53,21 @@ pub trait Http: Send + Sync {
 }
 
 /// An answer that refused a request.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Refusal {
     /// The method and path.
     pub request: String,
     pub status: u16,
     /// What GitHub said of it.
     pub message: String,
+    /// The permissions GitHub says the request takes of a token, where it
+    /// says.
+    pub permissions: Option<String>,
 }
+
+/// How GitHub starts its refusal of what a token isn't allowed, whatever its
+/// account may do: "… by personal access token", "… by integration".
+const BEYOND_TOKEN: &str = "Resource not accessible by";
 
 impl Refusal {
     pub fn new(request: &Request, response: &Response) -> Self {
@@ -83,7 +93,22 @@ impl Refusal {
             } else {
                 message
             },
+            permissions: response.permissions.clone(),
         }
+    }
+
+    /// The same refusal, of a read of `path` that wasn't sent.
+    pub fn of_read(&self, path: &str) -> Self {
+        Self {
+            request: format!("GET {path}"),
+            ..self.clone()
+        }
+    }
+
+    /// Whether GitHub refused for what the token is allowed, which is the
+    /// same in every repo the token is for.
+    pub fn beyond_token(&self) -> bool {
+        self.status == 403 && self.message.starts_with(BEYOND_TOKEN)
     }
 
     /// The refusal behind `err`, if that's what it is.
@@ -98,6 +123,7 @@ impl fmt::Display for Refusal {
             request,
             status,
             message,
+            permissions: _,
         } = self;
         write!(f, "{request}: {message} (HTTP {status})")
     }
@@ -170,13 +196,14 @@ impl Http for Network {
             (None, _) => self.agent.run(builder.body(Vec::new())?),
         };
         let mut response = response.with_context(what)?;
+        let header = |name: &str| {
+            let value = response.headers().get(name)?;
+            value.to_str().ok().map(str::to_owned)
+        };
         Ok(Response {
             status: response.status().as_u16(),
-            etag: response
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
+            etag: header("etag"),
+            permissions: header("x-accepted-github-permissions"),
             body: response
                 .body_mut()
                 .with_config()
@@ -242,6 +269,8 @@ pub mod fake {
     pub struct Fake {
         /// Status and body by method and path.
         answers: Mutex<BTreeMap<String, (u16, Vec<u8>)>>,
+        /// The permissions a request takes, by method and path.
+        permissions: Mutex<BTreeMap<String, String>>,
         /// Every request, writes with their body.
         asked: Mutex<Vec<String>>,
     }
@@ -264,6 +293,15 @@ pub mod fake {
         /// Refuses a request, saying `message`.
         pub fn refuse(&self, method: &str, path: &str, status: u16, message: &str) {
             self.answer(method, path, status, &json!({ "message": message }));
+        }
+
+        /// Refuses a read as beyond the token, for want of `permissions`.
+        pub fn beyond_token(&self, path: &str, permissions: &str) {
+            let message = "Resource not accessible by personal access token";
+            self.refuse("GET", path, 403, message);
+            let key = format!("GET {path}");
+            let mut takes = self.permissions.lock().unwrap();
+            takes.insert(key, permissions.to_owned());
         }
 
         /// Gives `repo`'s default branch these files.
@@ -321,15 +359,22 @@ pub mod fake {
                 None => (204, Vec::new()),
             };
             drop(answers);
+            let permissions = self.permissions.lock().unwrap().get(&key).cloned();
             let etag = (status == 200).then(|| format!("\"{}\"", String::from_utf8_lossy(&body)));
             if etag.is_some() && etag.as_deref() == request.etag {
                 return Ok(Response {
                     status: 304,
                     etag,
+                    permissions,
                     body: Vec::new(),
                 });
             }
-            Ok(Response { status, etag, body })
+            Ok(Response {
+                status,
+                etag,
+                permissions,
+                body,
+            })
         }
 
         fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()> {
@@ -430,6 +475,7 @@ mod tests {
         let response = Response {
             status,
             etag: None,
+            permissions: None,
             body: body.into(),
         };
         Refusal::new(&request, &response).into()
@@ -453,6 +499,26 @@ mod tests {
             format!("{html:#}"),
             "opening the PR: POST repos/me/app/pulls: refused (HTTP 502)"
         );
+    }
+
+    #[test]
+    fn knows_what_is_beyond_a_token() {
+        let token = r#"{"message": "Resource not accessible by personal access token"}"#;
+        let app = r#"{"message": "Resource not accessible by integration"}"#;
+        let limit = r#"{"message": "API rate limit exceeded"}"#;
+        let beyond = |status, body| {
+            let err = refusal(status, body);
+            Refusal::of(&err).unwrap().beyond_token()
+        };
+        assert!(beyond(403, token));
+        assert!(beyond(403, app));
+        assert!(!beyond(403, limit));
+        assert!(!beyond(404, token));
+
+        let err = refusal(403, token);
+        let other = Refusal::of(&err).unwrap().of_read("repos/me/lib/pulls");
+        assert_eq!(other.request, "GET repos/me/lib/pulls");
+        assert!(other.beyond_token());
     }
 
     #[test]

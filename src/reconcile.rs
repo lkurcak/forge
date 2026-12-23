@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::cargo::Workspace;
 use crate::diff::subset;
-use crate::gh::Gh;
+use crate::gh::{Gh, beyond_token};
 use crate::http::{not_found, says};
 use crate::manifest::{Actions, Manifest, Needs, Repo, Ruleset, Runners};
 use crate::workflow::{Call, Permissions};
@@ -37,7 +37,8 @@ pub const ARCHIVED: &str = "archived: take it out of the manifest";
 pub struct Outcome {
     /// A line per difference found (and fixed, when applying).
     pub drift: Vec<String>,
-    /// Sections that couldn't be checked or fixed.
+    /// Sections that couldn't be checked or fixed. Not those the token may
+    /// not read: `Gh` keeps them, for the run to say once ([`Gh::unread`]).
     pub errors: Vec<String>,
     /// Sections skipped because the repository can't have them.
     pub skipped: Vec<String>,
@@ -62,7 +63,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
     let actual = match gh.get(&base) {
         Ok(actual) => actual,
         Err(err) => {
-            outcome.errors.push(format!("{err:#}"));
+            outcome.fail(&err);
             return outcome;
         }
     };
@@ -97,8 +98,8 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
     let alerts = outcome.value(crate::dependabot::alerts(gh, &base));
     if !needs.settings.is_empty() {
         let alerts_on = alerts.as_ref().map(|a| !a.is_null());
-        let result = settings_drift(gh, mode, &base, &needs.settings, &actual, alerts_on);
-        outcome.record(result);
+        let wanted = &needs.settings;
+        settings_drift(gh, mode, &base, wanted, &actual, alerts_on, &mut outcome);
     }
 
     actions_drift(gh, mode, &base, &repo.actions, &mut outcome);
@@ -148,7 +149,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
                 outcome.manual.extend(findings.problems);
                 outcome.pending.extend(findings.pending);
             }
-            Err(err) => outcome.errors.push(format!("{err:#}")),
+            Err(err) => outcome.fail(&err),
         }
     }
 
@@ -157,7 +158,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
             outcome.manual.extend(findings.problems);
             outcome.pending.extend(findings.pending);
         }
-        Err(err) => outcome.errors.push(format!("{err:#}")),
+        Err(err) => outcome.fail(&err),
     }
 
     outcome
@@ -172,7 +173,7 @@ fn pins_behind(gh: &Gh, manifest: &Manifest, repo: &Repo, outcome: &mut Outcome)
                 .behind
                 .push(crate::pins::describe(file, pin, &b.pinned, latest)),
             Ok(None) => {}
-            Err(err) => outcome.errors.push(format!("{file}: {err:#}")),
+            Err(err) => outcome.fail(&err.context(file.clone())),
         }
     }
 }
@@ -210,7 +211,7 @@ fn workflows_drift(
     let files = match gh.dir(&full_name, ".github/workflows") {
         Ok(files) => files.unwrap_or_default(),
         Err(err) => {
-            outcome.errors.push(format!("{err:#}"));
+            outcome.fail(&err);
             return;
         }
     };
@@ -224,7 +225,7 @@ fn workflows_drift(
     if !public && manifest.watches_minutes() {
         match crate::runs::duplicates(gh, &base, &files) {
             Ok(found) => outcome.manual.extend(found),
-            Err(err) => outcome.errors.push(format!("{err:#}")),
+            Err(err) => outcome.fail(&err),
         }
     }
 }
@@ -233,15 +234,22 @@ impl Outcome {
     fn record(&mut self, result: Result<Vec<String>>) {
         match result {
             Ok(drift) => self.drift.extend(drift),
-            Err(err) => self.errors.push(format!("{err:#}")),
+            Err(err) => self.fail(&err),
         }
     }
 
     /// What `result` holds, or nothing and its error recorded.
     fn value<T>(&mut self, result: Result<T>) -> Option<T> {
-        result
-            .map_err(|err| self.errors.push(format!("{err:#}")))
-            .ok()
+        result.map_err(|err| self.fail(&err)).ok()
+    }
+
+    /// Records what kept a section from being checked or fixed, unless it's
+    /// a read GitHub refused as beyond the token: that's seldom this repo's
+    /// alone, and `gh` has kept it.
+    fn fail(&mut self, err: &anyhow::Error) {
+        if !beyond_token(err) {
+            self.errors.push(format!("{err:#}"));
+        }
     }
 }
 
@@ -254,7 +262,7 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
             Ok(None) => outcome
                 .skipped
                 .push("lints (no Cargo.toml at the root)".into()),
-            Err(err) => outcome.errors.push(format!("{err:#}")),
+            Err(err) => outcome.fail(&err),
         }
     }
 
@@ -264,7 +272,7 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
             Ok(None) => outcome
                 .manual
                 .push("Dockerfile: missing at the root".into()),
-            Err(err) => outcome.errors.push(format!("{err:#}")),
+            Err(err) => outcome.fail(&err),
         }
     }
 }
@@ -274,7 +282,8 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
 /// the same one. Its `dependabot_security_updates` is ignored even there, so
 /// it's read and set through `/automated-security-fixes`. `vulnerability_alerts`
 /// (Dependabot alerts) isn't a setting GitHub reports at all: whether they're
-/// on is `alerts_on`, from asking for them, and unknown if that failed.
+/// on is `alerts_on`, from asking for them, and unknown if that failed. Each
+/// of the four is recorded on its own: one that can't be read hides no other.
 fn settings_drift(
     gh: &Gh,
     mode: Mode,
@@ -282,13 +291,16 @@ fn settings_drift(
     settings: &Map<String, Value>,
     actual: &Value,
     alerts_on: Option<bool>,
-) -> Result<Vec<String>> {
+    outcome: &mut Outcome,
+) {
     let mut settings = settings.clone();
     let security = settings.remove("security_and_analysis");
     let alerts = settings.remove("vulnerability_alerts");
-    let mut drift = object_drift(gh, mode, "settings", &settings, actual, "PATCH", base)?;
+    outcome.record(object_drift(
+        gh, mode, "settings", &settings, actual, "PATCH", base,
+    ));
     if let (Some(alerts), Some(on)) = (alerts, alerts_on) {
-        drift.extend(vulnerability_alerts_drift(gh, mode, base, &alerts, on)?);
+        outcome.record(vulnerability_alerts_drift(gh, mode, base, &alerts, on));
     }
     if let Some(mut security) = security {
         // Ignored in the PATCH too, though its own endpoint works.
@@ -296,18 +308,26 @@ fn settings_drift(
             .as_object_mut()
             .and_then(|s| s.remove("dependabot_security_updates"));
         if let Some(updates) = updates {
-            drift.extend(security_updates_drift(gh, mode, base, &updates)?);
+            outcome.record(security_updates_drift(gh, mode, base, &updates));
         }
         // Private repos without GitHub Advanced Security report no
         // security_and_analysis at all, so an empty table isn't drift.
         if security.as_object().is_some_and(|s| !s.is_empty()) {
+            // A public repo always has one, which GitHub leaves out of its
+            // answer to a token that may not administer the repo.
+            if actual["private"] == false {
+                let held = !actual["security_and_analysis"].is_null();
+                gh.note_part(base, "security_and_analysis", "administration=read", held);
+                if !held {
+                    return;
+                }
+            }
             let security = Map::from_iter([("security_and_analysis".into(), security)]);
-            drift.extend(object_drift(
+            outcome.record(object_drift(
                 gh, mode, "settings", &security, actual, "PATCH", base,
-            )?);
+            ));
         }
     }
-    Ok(drift)
 }
 
 /// Dependabot security updates, its PRs fixing what alerts find. Read from
@@ -467,7 +487,7 @@ fn rulesets_drift(
                 .skipped
                 .push("rulesets (private repos need GitHub Pro)".into());
         }
-        Err(err) => outcome.errors.push(format!("{err:#}")),
+        Err(err) => outcome.fail(&err),
         Ok(existing) => {
             for ruleset in rulesets {
                 // Don't require a check before the repo can run its workflow.
@@ -573,7 +593,7 @@ fn variables_drift(gh: &Gh, mode: Mode, base: &str, needs: &Needs) -> Result<Vec
 fn runners_drift(gh: &Gh, base: &str, runners: &Runners, outcome: &mut Outcome) {
     match gh.get(&format!("{base}/actions/runners?per_page=100")) {
         Ok(actual) => outcome.manual.extend(runner_problems(runners, &actual)),
-        Err(err) => outcome.errors.push(format!("{err:#}")),
+        Err(err) => outcome.fail(&err),
     }
 }
 
@@ -791,6 +811,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::gh::Unread;
     use crate::http::fake::Fake;
     use crate::manifest::Environment;
 
@@ -804,6 +825,20 @@ mod tests {
             Value::Object(map) => map,
             _ => panic!("not an object"),
         }
+    }
+
+    /// What [`settings_drift`] finds of `wanted` in `actual`.
+    fn settings(
+        gh: &Gh,
+        mode: Mode,
+        wanted: &Map<String, Value>,
+        actual: &Value,
+        alerts_on: Option<bool>,
+    ) -> Outcome {
+        let mut outcome = Outcome::default();
+        settings_drift(gh, mode, BASE, wanted, actual, alerts_on, &mut outcome);
+        assert_eq!(outcome.errors, Vec::<String>::new());
+        outcome
     }
 
     /// What a section reports with `mode`, and what it sends: `f` runs with a
@@ -838,7 +873,7 @@ mod tests {
             "security_and_analysis": { "secret_scanning": { "status": "disabled" } },
         });
         let (reported, sent) = applied(&fake, |gh, mode| {
-            settings_drift(gh, mode, BASE, &wanted, &actual, Some(false)).unwrap()
+            settings(gh, mode, &wanted, &actual, Some(false)).drift
         });
         assert_eq!(reported.len(), 4, "{reported:?}");
         assert_eq!(
@@ -866,15 +901,80 @@ mod tests {
         // A private repo reports no security_and_analysis.
         let actual = json!({ "has_wiki": false });
         let (reported, sent) = applied(&fake, |gh, mode| {
-            settings_drift(gh, mode, BASE, &wanted, &actual, Some(true)).unwrap()
+            settings(gh, mode, &wanted, &actual, Some(true)).drift
         });
         assert_eq!((reported, sent), (Vec::new(), Vec::new()));
 
         // Alerts that couldn't be read are neither on nor off.
         let (reported, sent) = applied(&fake, |gh, mode| {
-            settings_drift(gh, mode, BASE, &wanted, &actual, None).unwrap()
+            settings(gh, mode, &wanted, &actual, None).drift
         });
         assert_eq!((reported, sent), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_setting_the_token_may_not_read_hides_no_other() {
+        let fake = Fake::new(&[]);
+        let admin = "administration=read";
+        fake.beyond_token("repos/me/app/automated-security-fixes", admin);
+        let wanted = map(json!({
+            "has_wiki": false,
+            "security_and_analysis": {
+                "secret_scanning": { "status": "enabled" },
+                "dependabot_security_updates": { "status": "enabled" },
+            },
+        }));
+        // GitHub leaves a public repo's security_and_analysis out of what
+        // it gives such a token.
+        let actual = json!({ "private": false, "has_wiki": true });
+        let unread = |what: &str| Unread {
+            what: what.to_owned(),
+            needs: Some(admin.to_owned()),
+            only_in: Vec::new(),
+        };
+        let (reported, sent) = applied(&fake, |gh, mode| {
+            let outcome = settings(gh, mode, &wanted, &actual, None);
+            let unread = [
+                unread("automated-security-fixes"),
+                unread("security_and_analysis"),
+            ];
+            assert_eq!(gh.unread(), unread);
+            outcome.drift
+        });
+        assert_eq!(reported, ["settings.has_wiki: expected false, found true"]);
+        assert_eq!(sent, [r#"PATCH repos/me/app {"has_wiki":false}"#]);
+
+        // A private repo may have none to report.
+        let actual = json!({ "private": true, "has_wiki": false });
+        let gh = fake.gh();
+        let outcome = settings(&gh, Mode::Check, &wanted, &actual, None);
+        assert_eq!(gh.unread(), [unread("automated-security-fixes")]);
+        assert_eq!(outcome.drift.len(), 1, "{:?}", outcome.drift);
+    }
+
+    #[test]
+    fn what_the_token_may_not_read_is_no_error_of_the_repos() {
+        let mut outcome = Outcome::default();
+        let variables = "repos/me/app/actions/variables?per_page=100";
+        let fake = Fake::new(&[]);
+        fake.beyond_token(variables, "actions_variables=read");
+        let gh = fake.gh();
+        outcome.fail(&gh.get(variables).unwrap_err());
+        assert_eq!(gh.unread().len(), 1);
+        // Writing is refused the same way, but where there's something to
+        // write, and that's a repo's own.
+        let token = "Resource not accessible by personal access token";
+        fake.refuse("PUT", "repos/me/app/topics", 403, token);
+        outcome.fail(&gh.api("PUT", "repos/me/app/topics", None).unwrap_err());
+        outcome.fail(&gh.get("repos/me/app/nope").unwrap_err());
+        assert_eq!(
+            outcome.errors,
+            [
+                format!("PUT repos/me/app/topics: {token} (HTTP 403)"),
+                "GET repos/me/app/nope: Not Found (HTTP 404)".to_owned(),
+            ]
+        );
+        assert_eq!(gh.unread().len(), 1);
     }
 
     #[test]

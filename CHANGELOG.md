@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-23
+
 ### Changed
+
+- `forge check` and `forge apply` say what the token may not read once, at
+  the end, with the permissions GitHub says it takes, and ask it of as few
+  of a user's repos as tell: there a token is allowed the same in every repo
+  it's for. Before, each refused read was an error line under its repo and a
+  request that counted, since a refusal can't be cached: for 43 repos and a
+  fine-grained token that can't administer them, 220 error lines, every repo
+  marked `!`, and 179 requests that counted. Now it's four lines and 24. The
+  run still exits 1. A repo is named where the refusal is its own, as a
+  public repo's is that the token isn't for.
 
 - `rust-ci.yml` publishes no image for a push that changes nothing but
   `BACKLOG.md`, `backlog/`, `CLAUDE.md`, `PROJECT.md` and the `untested`
@@ -18,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name a path the image holds.
 
 ### Fixed
+
+- A setting that can't be read no longer hides the others: each of a repo's
+  settings, its Dependabot alerts and security updates and the rest of
+  `security_and_analysis` is recorded on its own. And a public repo's
+  `security_and_analysis`, which GitHub leaves out of its answer to a token
+  that may not administer the repo, is among what went unread, not drift.
 
 - `rust-release.yml` published a release without the archive of a target
   GitHub found no runner to build, as 0.15.0's macOS one, and `rust-ci.yml`
@@ -389,7 +407,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/lkurcak/forge/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/lkurcak/forge/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/lkurcak/forge/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/lkurcak/forge/compare/v0.12.0...v0.13.0

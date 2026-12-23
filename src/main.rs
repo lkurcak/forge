@@ -20,6 +20,7 @@ mod stale;
 mod web;
 mod workflow;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ use std::thread;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::gh::Gh;
+use crate::gh::{Gh, Unread};
 use crate::manifest::{Manifest, Repo};
 use crate::progress::Progress;
 use crate::reconcile::{Mode, Outcome, reconcile};
@@ -302,6 +303,11 @@ fn sync(gh: &Gh, manifest: &Manifest, names: &[String], mode: Mode) -> Result<Ex
                 || (mode == Mode::Check && !outcome.drift.is_empty());
         },
     );
+    // Nothing says the repos are in line where forge couldn't look.
+    if let Some(unread) = unread_report(&gh.unread()) {
+        println!("{unread}");
+        failed = true;
+    }
 
     Ok(if failed {
         ExitCode::FAILURE
@@ -341,6 +347,34 @@ fn report(name: &str, outcome: &Outcome, mode: Mode) -> String {
         }
     }
     text
+}
+
+/// What the token may not read, said once for all the repos: a line for
+/// each set of permissions GitHub says the reading takes, with the repos
+/// where it's theirs alone.
+fn unread_report(unread: &[Unread]) -> Option<String> {
+    if unread.is_empty() {
+        return None;
+    }
+    let mut lines: BTreeMap<(&str, &[String]), Vec<&str>> = BTreeMap::new();
+    for one in unread {
+        let needs = one.needs.as_deref().unwrap_or_default();
+        lines
+            .entry((needs, &one.only_in))
+            .or_default()
+            .push(&one.what);
+    }
+    let mut text = "! the token may not read what follows, so it went unchecked".to_owned();
+    for ((needs, only_in), what) in lines {
+        write!(text, "\n    {}", what.join(", ")).expect("writing to a String");
+        if !needs.is_empty() {
+            write!(text, " (needs {needs})").expect("writing to a String");
+        }
+        if !only_in.is_empty() {
+            write!(text, " in {} alone", only_in.join(", ")).expect("writing to a String");
+        }
+    }
+    Some(text)
 }
 
 /// Maps `items` through `f` on `workers` threads, handing each result to `emit`
@@ -505,4 +539,35 @@ fn stale(gh: &Gh, manifest: &Manifest, days: i64) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_token_may_not_read_is_said_once() {
+        assert_eq!(unread_report(&[]), None);
+        let unread = |what: &str, needs: Option<&str>, only_in: &[&str]| Unread {
+            what: what.to_owned(),
+            needs: needs.map(str::to_owned),
+            only_in: only_in.iter().map(ToString::to_string).collect(),
+        };
+        let admin = Some("administration=read");
+        let unread = [
+            unread("actions/permissions", admin, &[]),
+            unread("actions/runners", admin, &[]),
+            unread("actions/secrets", Some("secrets=read"), &[]),
+            unread("dependabot/alerts", Some("alerts=read"), &["cfg", "ocalc"]),
+            unread("hooks", None, &[]),
+        ];
+        assert_eq!(
+            unread_report(&unread).unwrap(),
+            "! the token may not read what follows, so it went unchecked
+    hooks
+    actions/permissions, actions/runners (needs administration=read)
+    dependabot/alerts (needs alerts=read) in cfg, ocalc alone
+    actions/secrets (needs secrets=read)"
+        );
+    }
 }
