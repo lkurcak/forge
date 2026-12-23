@@ -450,6 +450,21 @@ When gh isn't signed in as the owner, as for an organization, it uses the
 active account's token instead, which needs admin access to the owner's
 repos. `GH_TOKEN` overrides both.
 
+A token that's allowed less still checks what it may read. `forge check`
+ends with what it may not, once for all the repos, and exits 1:
+
+```text
+! the token may not read what follows, so it went unchecked
+    actions/permissions, actions/runners, security_and_analysis (needs administration=read)
+    actions/variables (needs actions_variables=read)
+    dependabot/alerts (needs vulnerability_alerts=read) in notes, dotfiles alone
+```
+
+Each is what a repo's API path is after its name, or the part of an answer
+GitHub left out, with the permissions GitHub says it takes. Repos are named
+where the others' was read: a fine-grained token for some repos is answered
+by the public ones it isn't for, with what anyone may read.
+
 ## API requests
 
 GitHub allows an account 5,000 API requests an hour, whoever makes them.
@@ -460,6 +475,15 @@ Files are read once per version, not once per run. So the first `forge
 check` costs about 17 requests per repo, and later ones what changed since,
 plus whatever GitHub refuses. An answer nothing has asked for in a month is
 deleted, and so can all of them be, at any time.
+
+A refusal can't be kept, and counts each time. So what a token isn't allowed
+is asked of as few repos as tell. In a user's repos a token is allowed the
+same in every one it's for, and a private repo that answers at all is one of
+those: once one refuses a read as beyond the token, the other private repos
+aren't asked for it, nor the public ones once one of them has refused it
+too. Until then a public repo's refusal may be its own. An organization's
+repos are each asked, since what a member's token may do there goes by their
+role in each.
 
 ## Contributing
 

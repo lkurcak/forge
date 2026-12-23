@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -56,13 +57,104 @@ const RAW: &str = "application/vnd.github.raw";
 /// last time still holds, and only blobs aren't asked for again. What
 /// the API doesn't do alone (encrypting secrets, auto-merge, git) goes
 /// through the `gh` CLI, which also keeps the token.
+///
+/// A read GitHub refuses as beyond the token can't be cached, and counts
+/// against the rate limit each time. But in a user's repos a token is allowed
+/// the same in every one it's for, so what one repo's answer says of the
+/// others isn't asked of them: see [`Reads`]. What was refused is kept, for a
+/// run to say once ([`Gh::unread`]), and the error says so ([`BeyondToken`]).
 pub struct Gh {
     token: String,
     http: Box<dyn Http>,
     cache: Option<Cache>,
+    /// Whether each of a user's repos read so far is private, by
+    /// `owner/name`. Not an organization's: there what a member's token may
+    /// do differs with their role, repo by repo.
+    private: Mutex<HashMap<String, bool>>,
+    /// What the token met of each kind of thing asked for so far.
+    kinds: Mutex<HashMap<String, Arc<Reads>>>,
     /// The files of each repo read so far, by repo and ref. A run sees a repo
     /// as it was when it first looked.
     trees: Mutex<HashMap<(String, String), Arc<Tree>>>,
+}
+
+/// What the token met of one kind of thing in the repos, like their
+/// `actions/permissions`: what a path is after `repos/{owner}/{name}/`,
+/// without the query.
+#[derive(Default)]
+struct Reads {
+    /// Whether the token may read it in a user's private repo. One that
+    /// answers at all is a repo the token is for, so the first one's answer
+    /// is every one's.
+    private: Mutex<Reach>,
+    /// Whether it may in a public repo, where that follows from one's answer:
+    /// once a private repo's was refused. Till then a public repo's refusal
+    /// may be its own, as GitHub also answers a token that isn't for it, with
+    /// what anyone may read.
+    public: Mutex<Reach>,
+    met: Mutex<Met>,
+}
+
+/// Whether the token may read a kind of thing in a class of repos.
+#[derive(Default)]
+enum Reach {
+    /// Nothing has had an answer yet.
+    #[default]
+    Unknown,
+    Allowed,
+    /// How GitHub refused the first read.
+    Refused(Refusal),
+}
+
+/// The answers about a kind of thing so far.
+#[derive(Default)]
+struct Met {
+    /// Whether GitHub let the token have any repo's.
+    read: bool,
+    /// The repos (`owner/name`) whose it refused the token.
+    refused: BTreeSet<String>,
+    /// The permissions GitHub said reading it takes.
+    needs: Option<String>,
+}
+
+/// A kind of thing GitHub refused the token, so that it went unread.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unread {
+    /// What a repo's path is after its name, like `actions/permissions`, or
+    /// the part of an answer GitHub left out.
+    pub what: String,
+    /// The permissions GitHub says reading it takes, where it says.
+    pub needs: Option<String>,
+    /// The repos (their names) that refused it, where another repo's was
+    /// read. None where no repo's was: then it's the token's lack, not theirs.
+    pub only_in: Vec<String>,
+}
+
+/// What an error says on top of the [`Refusal`], where [`Gh`] keeps it for
+/// [`Gh::unread`].
+#[derive(Debug)]
+pub struct BeyondToken;
+
+impl fmt::Display for BeyondToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the token may not read this")
+    }
+}
+
+/// Whether `err` is a read GitHub refused as beyond the token, which [`Gh`]
+/// has kept.
+pub fn beyond_token(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<BeyondToken>().is_some()
+}
+
+/// The repo (`owner/name`) and the kind of thing `path` asks of it. `None`
+/// for the repo itself, and for what isn't a repo's.
+fn of_repo(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("repos/")?;
+    let (name, _) = rest.match_indices('/').nth(1)?;
+    let kind = &rest[name + 1..];
+    let kind = kind.split('?').next().unwrap_or(kind);
+    (!kind.is_empty()).then_some((&rest[..name], kind))
 }
 
 /// Every file and directory of a repo at one commit.
@@ -127,6 +219,8 @@ impl Gh {
             http: Box::new(Network::new(token.clone())),
             token,
             cache: cache.map(|dir| Cache::open(dir.join("api"))),
+            private: Mutex::default(),
+            kinds: Mutex::default(),
             trees: Mutex::default(),
         })
     }
@@ -137,6 +231,8 @@ impl Gh {
             token: String::new(),
             http,
             cache,
+            private: Mutex::default(),
+            kinds: Mutex::default(),
             trees: Mutex::default(),
         }
     }
@@ -190,8 +286,127 @@ impl Gh {
         }
     }
 
-    /// GETs `path`, from the cache if GitHub says that still holds.
+    /// GETs `path`, from the cache if GitHub says that still holds, or not at
+    /// all where another repo's answer says GitHub would refuse the token.
     fn read(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
+        let Some((repo, kind)) = of_repo(path) else {
+            let body = self.fetch(path, accept)?;
+            self.learn_visibility(path, &body);
+            return Ok(body);
+        };
+        let kind = self.reads(kind);
+        let private = lock(&self.private).get(repo).copied();
+        let answer = match private {
+            Some(true) => self.first(&kind.private, path, accept),
+            // Waits for a private repo's first read, if one is on its way.
+            Some(false) if matches!(*lock(&kind.private), Reach::Refused(_)) => {
+                self.first(&kind.public, path, accept)
+            }
+            _ => self.fetch(path, accept),
+        };
+        let mut met = lock(&kind.met);
+        match answer.as_ref().map_err(Refusal::of) {
+            Err(Some(refusal)) if refusal.beyond_token() => {
+                met.refused.insert(repo.to_owned());
+                met.needs.clone_from(&refusal.permissions);
+                drop(met);
+                answer.context(BeyondToken)
+            }
+            // Any other answer is GitHub's to a token it lets ask.
+            Ok(_) | Err(Some(_)) => {
+                met.read = true;
+                drop(met);
+                answer
+            }
+            Err(None) => answer,
+        }
+    }
+
+    /// What the token met of `kind` so far.
+    fn reads(&self, kind: &str) -> Arc<Reads> {
+        Arc::clone(lock(&self.kinds).entry(kind.to_owned()).or_default())
+    }
+
+    /// Takes whether a user's repo is private from GitHub's answer about it.
+    fn learn_visibility(&self, path: &str, body: &[u8]) {
+        let repo = path.strip_prefix("repos/").filter(|repo| {
+            repo.matches('/').count() == 1 && !repo.ends_with('/') && !repo.contains('?')
+        });
+        if let Some(repo) = repo
+            && let Ok(answer) = serde_json::from_slice::<Value>(body)
+            && answer["owner"]["type"] == "User"
+            && let Some(private) = answer["private"].as_bool()
+        {
+            lock(&self.private).insert(repo.to_owned(), private);
+        }
+    }
+
+    /// GETs `path` for a class of repos that `reach` is of: the class's first
+    /// read is made while its others wait, and if GitHub refuses it as
+    /// beyond the token, that's their answer too, without asking.
+    fn first(&self, reach: &Mutex<Reach>, path: &str, accept: &str) -> Result<Vec<u8>> {
+        let mut reach = lock(reach);
+        match &*reach {
+            Reach::Allowed => {
+                drop(reach);
+                self.fetch(path, accept)
+            }
+            Reach::Refused(refusal) => Err(refusal.of_read(path).into()),
+            Reach::Unknown => {
+                let answer = self.fetch(path, accept);
+                match answer.as_ref().map_err(Refusal::of) {
+                    Err(Some(refusal)) if refusal.beyond_token() => {
+                        *reach = Reach::Refused(refusal.clone());
+                    }
+                    Ok(_) | Err(Some(_)) => *reach = Reach::Allowed,
+                    // No answer at all: the next read of the kind asks.
+                    Err(None) => {}
+                }
+                answer
+            }
+        }
+    }
+
+    /// Notes whether GitHub's answer about the repo at `base` held `part`,
+    /// which it leaves out for a token without the permissions `needs`.
+    pub fn note_part(&self, base: &str, part: &str, needs: &str, held: bool) {
+        let kind = self.reads(part);
+        let mut met = lock(&kind.met);
+        if held {
+            met.read = true;
+        } else {
+            let repo = base.strip_prefix("repos/").unwrap_or(base);
+            met.refused.insert(repo.to_owned());
+            met.needs = Some(needs.to_owned());
+        }
+    }
+
+    /// What GitHub refused the token so far, in order.
+    pub fn unread(&self) -> Vec<Unread> {
+        let kinds = lock(&self.kinds);
+        let mut unread: Vec<Unread> = kinds
+            .iter()
+            .filter_map(|(what, kind)| {
+                let met = lock(&kind.met);
+                let name = |repo: &String| repo.rsplit('/').next().unwrap_or(repo).to_owned();
+                (!met.refused.is_empty()).then(|| Unread {
+                    what: what.clone(),
+                    needs: met.needs.clone(),
+                    only_in: if met.read {
+                        met.refused.iter().map(name).collect()
+                    } else {
+                        Vec::new()
+                    },
+                })
+            })
+            .collect();
+        drop(kinds);
+        unread.sort_by(|a, b| a.what.cmp(&b.what));
+        unread
+    }
+
+    /// GETs `path`, from the cache if GitHub says that still holds.
+    fn fetch(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
         let key = format!("{path} {accept}");
         let cached = self.cache.as_ref().and_then(|c| c.get(&key));
         let request = Request {
@@ -529,6 +744,11 @@ impl Gh {
     }
 }
 
+/// Locks what no thread panics while holding.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().expect("no panic while locked")
+}
+
 /// The JSON in a response's body; nothing, as a 204 has, is null.
 fn parse(method: &str, path: &str, body: &[u8]) -> Result<Value> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -582,6 +802,185 @@ mod tests {
         // What's cached is no answer once GitHub refuses.
         fake.refuse("GET", "repos/me/app", 403, "Forbidden");
         assert!(run(&fake, &dir).get("repos/me/app").is_err());
+    }
+
+    /// A GitHub with these private and public repos of `me`, a user or an
+    /// organization, and a run of forge that has read each.
+    fn repos_of(owner: &str, private: &[&str], public: &[&str]) -> (Arc<Fake>, Gh) {
+        let fake = Fake::new(&[]);
+        let gh = fake.gh();
+        for (names, private) in [(private, true), (public, false)] {
+            for name in names {
+                let repo = format!("repos/me/{name}");
+                let answer = json!({ "private": private, "owner": { "type": owner } });
+                fake.answer("GET", &repo, 200, &answer);
+                gh.get(&repo).unwrap();
+            }
+        }
+        fake.asked();
+        (fake, gh)
+    }
+
+    fn repos(private: &[&str], public: &[&str]) -> (Arc<Fake>, Gh) {
+        repos_of("User", private, public)
+    }
+
+    /// The names of the repos asked for `kind` since the last time.
+    fn asked_of(fake: &Fake, kind: &str) -> Vec<String> {
+        let asked = fake.asked().into_iter().map(|asked| {
+            let (repo, asked_kind) = of_repo(asked.strip_prefix("GET ").unwrap()).unwrap();
+            assert_eq!(asked_kind, kind);
+            repo.strip_prefix("me/").unwrap().to_owned()
+        });
+        asked.collect()
+    }
+
+    const VARIABLES: &str = "actions/variables";
+    const ALERTS: &str = "dependabot/alerts";
+
+    /// Whether the token may read `repo`'s `kind`.
+    fn may_read(gh: &Gh, repo: &str, kind: &str) -> bool {
+        let path = format!("repos/me/{repo}/{kind}?per_page=100");
+        match gh.get(&path) {
+            Ok(_) => true,
+            Err(err) => {
+                assert!(beyond_token(&err), "{err:#}");
+                assert_eq!(Refusal::of(&err).unwrap().request, format!("GET {path}"));
+                assert!(format!("{err:#}").starts_with("the token may not read this: GET "));
+                false
+            }
+        }
+    }
+
+    fn refuse(fake: &Fake, repos: &[&str], kind: &str, needs: &str) {
+        for repo in repos {
+            fake.beyond_token(&format!("repos/me/{repo}/{kind}?per_page=100"), needs);
+        }
+    }
+
+    fn unread(what: &str, needs: &str, only_in: &[&str]) -> Unread {
+        Unread {
+            what: what.to_owned(),
+            needs: Some(needs.to_owned()),
+            only_in: only_in.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn what_the_token_may_not_read_is_asked_of_one_repo() {
+        let (fake, gh) = repos(&["a", "b", "c"], &["p", "q", "r"]);
+        let all = ["a", "b", "c", "p", "q", "r"];
+        refuse(&fake, &all, VARIABLES, "actions_variables=read");
+        // A public repo's refusal may be its own, till a private repo's says
+        // the token lacks what it takes.
+        for repo in ["p", "a", "b", "q", "r", "c"] {
+            assert!(!may_read(&gh, repo, VARIABLES));
+        }
+        assert_eq!(asked_of(&fake, VARIABLES), ["p", "a", "q"]);
+        let variables = unread(VARIABLES, "actions_variables=read", &[]);
+        assert_eq!(gh.unread(), [variables]);
+
+        // The next run asks again: the token may be allowed more by then.
+        let (_, gh) = (fake.asked(), fake.gh());
+        assert!(gh.get("repos/me/c/actions/variables?per_page=100").is_err());
+        assert_eq!(asked_of(&fake, VARIABLES), ["c"]);
+    }
+
+    #[test]
+    fn a_public_repo_the_token_isnt_for_speaks_for_itself() {
+        let (fake, gh) = repos(&["a", "b"], &["p", "q", "r"]);
+        // The token may read alerts, but it isn't for p and r.
+        refuse(&fake, &["p", "r"], ALERTS, "vulnerability_alerts=read");
+        for repo in ["a", "b", "q"] {
+            let alerts = format!("repos/me/{repo}/{ALERTS}?per_page=100");
+            fake.answer("GET", &alerts, 200, &json!([]));
+        }
+        let read: Vec<bool> = ["p", "a", "b", "q", "r"]
+            .iter()
+            .map(|repo| may_read(&gh, repo, ALERTS))
+            .collect();
+        assert_eq!(read, [false, true, true, true, false]);
+        assert_eq!(asked_of(&fake, ALERTS), ["p", "a", "b", "q", "r"]);
+        let alerts = unread(ALERTS, "vulnerability_alerts=read", &["p", "r"]);
+        assert_eq!(gh.unread(), [alerts]);
+    }
+
+    #[test]
+    fn what_anyone_may_read_of_a_public_repo_is_still_read() {
+        let (fake, gh) = repos(&["a", "b"], &["p", "q"]);
+        refuse(&fake, &["a", "b"], "environments", "actions=read");
+        for repo in ["p", "q"] {
+            let environments = format!("repos/me/{repo}/environments?per_page=100");
+            fake.answer("GET", &environments, 200, &json!({}));
+        }
+        let read: Vec<bool> = ["a", "p", "b", "q"]
+            .iter()
+            .map(|repo| may_read(&gh, repo, "environments"))
+            .collect();
+        assert_eq!(read, [false, true, false, true]);
+        assert_eq!(asked_of(&fake, "environments"), ["a", "p", "q"]);
+        let environments = unread("environments", "actions=read", &["a", "b"]);
+        assert_eq!(gh.unread(), [environments]);
+    }
+
+    #[test]
+    fn a_repo_forge_hasnt_read_is_asked() {
+        let (fake, gh) = repos(&["a"], &[]);
+        refuse(&fake, &["a", "x", "y"], VARIABLES, "actions_variables=read");
+        for repo in ["a", "x", "y"] {
+            assert!(!may_read(&gh, repo, VARIABLES));
+        }
+        assert_eq!(asked_of(&fake, VARIABLES), ["a", "x", "y"]);
+    }
+
+    #[test]
+    fn an_organizations_repos_are_each_asked() {
+        // A member's token may do in each what their role there allows.
+        let (fake, gh) = repos_of("Organization", &["a", "b", "c"], &[]);
+        refuse(&fake, &["a", "c"], VARIABLES, "actions_variables=read");
+        let variables = "repos/me/b/actions/variables?per_page=100";
+        fake.answer("GET", variables, 200, &json!({}));
+        let read: Vec<bool> = ["a", "b", "c"]
+            .iter()
+            .map(|repo| may_read(&gh, repo, VARIABLES))
+            .collect();
+        assert_eq!(read, [false, true, false]);
+        assert_eq!(asked_of(&fake, VARIABLES), ["a", "b", "c"]);
+        let variables = unread(VARIABLES, "actions_variables=read", &["a", "c"]);
+        assert_eq!(gh.unread(), [variables]);
+    }
+
+    #[test]
+    fn repos_read_at_once_wait_for_the_first_answer() {
+        let names: Vec<String> = (0..16).map(|n| n.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (fake, gh) = repos(&names, &[]);
+        refuse(&fake, &names, "actions/runners", "administration=read");
+        std::thread::scope(|scope| {
+            for name in &names {
+                let gh = &gh;
+                scope.spawn(move || assert!(!may_read(gh, name, "actions/runners")));
+            }
+        });
+        assert_eq!(fake.asked().len(), 1);
+    }
+
+    #[test]
+    fn knows_what_a_path_asks_of_which_repo() {
+        let variables = "repos/me/app/actions/variables?per_page=100";
+        assert_eq!(of_repo(variables), Some(("me/app", "actions/variables")));
+        assert_eq!(
+            of_repo("repos/me/app/pulls/1/files"),
+            Some(("me/app", "pulls/1/files"))
+        );
+        for other in [
+            "repos/me/app",
+            "repos/me/app/",
+            "user/repos",
+            "search/issues?q=a/b/c",
+        ] {
+            assert_eq!(of_repo(other), None, "{other}");
+        }
     }
 
     #[test]
