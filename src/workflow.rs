@@ -15,6 +15,10 @@
 //! GitHub won't start a shared workflow at all when one of its jobs asks for
 //! a permission the call doesn't grant, even a job that would be skipped, so
 //! a call must grant every permission the workflow's jobs ask for.
+//!
+//! What's in a workflow of the repo's own is its business, but for where a
+//! private one's Linux jobs run: with `[runner]`, there, as the shared
+//! workflows' do.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,6 +27,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use crate::gh::Gh;
+use crate::manifest::RUNNER_VARIABLE;
 
 pub struct SharedWorkflow {
     /// The file's stem, which is also the tag of every repo calling it.
@@ -262,15 +267,9 @@ impl SharedWorkflow {
                 permissions.add(&asked);
             }
         }
-        // A job's `if` turning it off on private repos, as pr-title's does.
-        let skips_private = yaml["jobs"].as_object().is_some_and(|jobs| {
-            !jobs.is_empty()
-                && jobs.values().all(|job| {
-                    job["if"]
-                        .as_str()
-                        .is_some_and(|c| c.contains("!github.event.repository.private"))
-                })
-        });
+        let skips_private = yaml["jobs"]
+            .as_object()
+            .is_some_and(|jobs| !jobs.is_empty() && jobs.values().all(skips_private));
         let triggers = example
             .map(|example| {
                 let yaml: Value = serde_yaml_ng::from_str(example)
@@ -528,6 +527,89 @@ pub fn file_problems(
         }
     }
     problems
+}
+
+/// Whether the job's `if` turns it off on private repos, as pr-title's does.
+fn skips_private(job: &Value) -> bool {
+    job["if"]
+        .as_str()
+        .is_some_and(|c| c.contains("!github.event.repository.private"))
+}
+
+/// The Linux jobs in `text`, a private repo's own workflow `file`, that run
+/// on GitHub's runners, which bills their minutes, and not on `[runner]`'s,
+/// labeled `home`. macOS, Windows and arm64 jobs have to, and a label only
+/// known as the workflow runs (another job's output, an input) can't be told.
+pub fn billed_jobs(file: &str, text: &str, home: &str) -> Result<Vec<String>> {
+    let yaml: Value = serde_yaml_ng::from_str(text)
+        .with_context(|| format!("parsing .github/workflows/{file}"))?;
+    Ok(yaml["jobs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, job)| !skips_private(job))
+        .filter_map(|(name, job)| {
+            let labels = runner_labels(job);
+            let label = labels.iter().find_map(|l| github_linux(l, home))?;
+            Some(format!(
+                ".github/workflows/{file}: private repo, so job {name} shouldn't run on {label}, which GitHub bills: make that ${{{{ vars.{RUNNER_VARIABLE} || '{label}' }}}}"
+            ))
+        })
+        .collect())
+}
+
+/// What a job's `runs-on` may be, as written: each value the matrix gives it,
+/// if that's where it's from. Nothing for a list with `self-hosted`, or for a
+/// runner group, which doesn't say whose runners it holds.
+fn runner_labels(job: &Value) -> Vec<String> {
+    let runs_on = &job["runs-on"];
+    let from_matrix = runs_on.as_str().and_then(|expression| {
+        let inner = expression.trim().strip_prefix("${{")?.strip_suffix("}}")?;
+        let path = inner.trim().strip_prefix("matrix.")?;
+        path.chars().all(in_name).then_some(path)
+    });
+    let Some(path) = from_matrix else {
+        return labels(runs_on);
+    };
+    let (key, rest) = path.split_once('.').unwrap_or((path, ""));
+    let matrix = &job["strategy"]["matrix"];
+    let listed = matrix[key].as_array().into_iter().flatten();
+    let included = matrix["include"].as_array().into_iter().flatten();
+    listed
+        .chain(included.map(|entry| &entry[key]))
+        .map(|value| {
+            rest.split('.')
+                .filter(|key| !key.is_empty())
+                .fold(value, |value, key| &value[key])
+        })
+        .flat_map(labels)
+        .collect()
+}
+
+/// The labels of a `runs-on` naming one or a list, unless they're a
+/// self-hosted runner's.
+fn labels(runs_on: &Value) -> Vec<String> {
+    let labels = values(runs_on);
+    if labels.iter().any(|label| label == "self-hosted") {
+        return Vec::new();
+    }
+    labels
+}
+
+/// Whether a runner's label or a matrix path (`matrix.os`) may hold `c`.
+const fn in_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')
+}
+
+/// GitHub's x86-64 Linux runner that `label` names, alone or in an
+/// expression, unless that asks for `[runner]`'s first.
+fn github_linux<'a>(label: &'a str, home: &str) -> Option<&'a str> {
+    if label.contains(RUNNER_VARIABLE) {
+        return None;
+    }
+    label
+        .split(|c| !in_name(c))
+        .find(|name| name.starts_with("ubuntu-") && !name.ends_with("-arm") && *name != home)
 }
 
 /// `on:` as a map of event to filters (null for none), whichever of YAML's
@@ -1052,6 +1134,75 @@ jobs:
             Vec::<String>::new()
         );
         assert_eq!(problems("me/app", &["rust-ci.yml"], &[]).len(), 1);
+    }
+
+    /// What [`billed_jobs`] says of a workflow with these `jobs`.
+    fn billed(jobs: &str) -> Vec<String> {
+        billed_jobs("build.yml", &format!("on: push\njobs:\n{jobs}"), "home").unwrap()
+    }
+
+    #[test]
+    fn a_private_repos_linux_jobs_run_on_its_own_runner() {
+        assert_eq!(
+            billed("  image:\n    runs-on: ubuntu-latest\n  notes:\n    runs-on: [ubuntu-24.04]\n"),
+            [
+                ".github/workflows/build.yml: private repo, so job image shouldn't run on ubuntu-latest, which GitHub bills: make that ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}",
+                ".github/workflows/build.yml: private repo, so job notes shouldn't run on ubuntu-24.04, which GitHub bills: make that ${{ vars.FORGE_RUNNER || 'ubuntu-24.04' }}",
+            ]
+        );
+        for fine in [
+            "runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}",
+            "runs-on: home",
+            "runs-on: [self-hosted, ubuntu-24.04]",
+            "runs-on: { group: builders, labels: ubuntu-latest }",
+            "runs-on: macos-latest",
+            "runs-on: windows-latest",
+            "runs-on: ubuntu-24.04-arm",
+            "runs-on: ${{ needs.plan.outputs.runner }}",
+            "uses: me/shared/.github/workflows/build.yml@v1",
+            "if: ${{ !github.event.repository.private }}\n    runs-on: ubuntu-latest",
+        ] {
+            assert_eq!(
+                billed(&format!("  x:\n    {fine}\n")),
+                Vec::<String>::new(),
+                "{fine}"
+            );
+        }
+        let home = "jobs:\n  x:\n    runs-on: ubuntu-home\n";
+        assert_eq!(
+            billed_jobs("build.yml", home, "ubuntu-home").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(billed_jobs("build.yml", "jobs: [", "home").is_err());
+    }
+
+    #[test]
+    fn a_runner_from_an_expression_or_the_matrix_is_found() {
+        let one = |job: &str| {
+            let found = billed(&format!("  x:\n{job}"));
+            assert!(found.len() <= 1, "a line per job: {found:?}");
+            !found.is_empty()
+        };
+        assert!(one(
+            "    runs-on: ${{ matrix.arm && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}\n"
+        ));
+        let matrix = |runs_on: &str, matrix: &str| {
+            one(&format!(
+                "    runs-on: ${{{{ {runs_on} }}}}\n    strategy:\n      matrix:\n{matrix}"
+            ))
+        };
+        let listed = "        os: [macos-latest, ubuntu-latest, ubuntu-24.04]\n";
+        assert!(matrix("matrix.os", listed));
+        assert!(!matrix("matrix.arch", listed));
+        assert!(!matrix("matrix.os", "        os: [macos-latest]\n"));
+        let own = "        os: [\"${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}\"]\n";
+        assert!(!matrix("matrix.os", own));
+        let included = "        include:\n          - target: { runner: ubuntu-latest }\n";
+        assert!(matrix("matrix.target.runner", included));
+        // A matrix another job works out.
+        assert!(!one(
+            "    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}\n"
+        ));
     }
 
     #[test]

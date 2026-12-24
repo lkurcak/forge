@@ -137,7 +137,9 @@ rulesets = ["protect-default-branch"]
   one repo, so every private repo whose workflows run there (a call of a
   shared workflow that doesn't skip private repos, or `own_workflows`)
   must have one online with that label, or forge reports it. Its own
-  workflows can use the same `runs-on` expression. Public repos must have
+  workflows' Linux jobs take the same `runs-on` expression: forge reports
+  one that names GitHub's `ubuntu-…` instead, itself or through its matrix,
+  and so bills minutes while the runner sits idle. Public repos must have
   neither the variables nor any self-hosted runner: anyone can open a pull
   request there, and its jobs would run on your machine.
 - `release_tag_prefix`: the latest GitHub release of each repo must be

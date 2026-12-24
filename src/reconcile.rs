@@ -179,9 +179,10 @@ fn pins_behind(gh: &Gh, manifest: &Manifest, repo: &Repo, outcome: &mut Outcome)
 }
 
 /// What's wrong with the repo's workflows: its calls of shared workflows,
-/// files in .github/workflows that aren't calls or its own, and (on private
-/// repos, when `private_ci` watches their minutes) workflows that built a
-/// commit more than once. Only reported, since the fix is a commit.
+/// files in .github/workflows that aren't calls or its own, and on private
+/// repos its own workflows' jobs that belong on `[runner]`, and (when
+/// `private_ci` watches their minutes) workflows that built a commit more
+/// than once. Only reported, since the fix is a commit.
 fn workflows_drift(
     gh: &Gh,
     manifest: &Manifest,
@@ -222,6 +223,21 @@ fn workflows_drift(
         calls,
         &repo.own_workflows,
     ));
+    if let Some(label) = manifest.runner_label()
+        && !public
+    {
+        for file in repo.own_workflows.iter().filter(|f| files.contains(f)) {
+            let billed = gh
+                .file(&full_name, &format!(".github/workflows/{file}"), None)
+                .and_then(|text| {
+                    crate::workflow::billed_jobs(file, &text.unwrap_or_default(), label)
+                });
+            match billed {
+                Ok(found) => outcome.manual.extend(found),
+                Err(err) => outcome.fail(&err),
+            }
+        }
+    }
     if !public && manifest.watches_minutes() {
         match crate::runs::duplicates(gh, &base, &files) {
             Ok(found) => outcome.manual.extend(found),
@@ -1289,6 +1305,38 @@ mod tests {
         let problems = runner_problems(&home, &other);
         assert!(problems[0].contains("none labeled home"), "{problems:?}");
         assert_eq!(runner_problems(&home, &runners(&[])).len(), 1);
+    }
+
+    /// What [`workflows_drift`] says of a repo with a build.yml of its own on
+    /// GitHub's runner, with `manifest` at the top of the manifest.
+    fn own_workflow(name: &str, manifest: &str, private: bool) -> Vec<String> {
+        let path = std::env::temp_dir().join(format!("forge-{name}-{}.toml", std::process::id()));
+        let app = "[repos.app]\nown_workflows = [\"build.yml\"]\n";
+        fs::write(&path, format!("owner = \"me\"\n{manifest}\n{app}")).unwrap();
+        let manifest = Manifest::load(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let fake = Fake::new(&[]);
+        let job = "on: push\njobs:\n  x:\n    runs-on: ubuntu-latest\n";
+        fake.files("me/app", &[(".github/workflows/build.yml", job)]);
+        let mut outcome = Outcome::default();
+        let actual = json!({ "private": private, "default_branch": "main" });
+        let repo = &manifest.repos[0];
+        workflows_drift(&fake.gh(), &manifest, repo, &[], &actual, &mut outcome);
+        assert_eq!(outcome.errors, Vec::<String>::new());
+        outcome.manual
+    }
+
+    #[test]
+    fn a_private_repos_own_workflow_belongs_on_the_runner() {
+        let runner = "[runner]\nlabel = \"home\"";
+        let private = own_workflow("own-private", runner, true);
+        assert_eq!(private.len(), 1, "{private:?}");
+        assert!(private[0].contains("build.yml: private repo, so job x"));
+        assert_eq!(
+            own_workflow("own-public", runner, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(own_workflow("own-without", "", true), Vec::<String>::new());
     }
 
     #[test]

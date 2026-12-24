@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- With `[runner]`, `forge check` reports a private repo's own workflow
+  (`own_workflows`) with a Linux job on GitHub's runners, which bills
+  minutes the repo's own runner wouldn't: `runs-on: ubuntu-latest` where it
+  should be `${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}`. Labels in an
+  expression or the job's matrix count too; macOS, Windows and arm64 jobs
+  don't, nor one whose `if` skips private repos.
+
 ### Changed
 
 - A rerun of `rust-release.yml` finishes what an earlier attempt began: it
