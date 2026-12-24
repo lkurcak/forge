@@ -766,14 +766,14 @@ jobs:
         );
     }
 
-    /// rust-ci.yml and t-ci.yml tell alike which changes skip the checks:
-    /// each has the `untested` input, and every step `changes` (rust-ci's
-    /// job, its `container`, its light `ok`, and t-ci's `ok`) runs the same
-    /// script.
+    /// rust-ci.yml, t-ci.yml and node-ci.yml tell alike which changes skip
+    /// the checks: each has the `untested` input, and every step `changes`
+    /// (rust-ci's job, its `container`, its light `ok`, and the others' `ok`)
+    /// runs the same script.
     #[test]
     fn the_ci_workflows_skip_alike() {
         let mut scripts = Vec::new();
-        for file in ["rust-ci.yml", "t-ci.yml"] {
+        for file in ["rust-ci.yml", "t-ci.yml", "node-ci.yml"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(".github/workflows")
                 .join(file);
@@ -787,10 +787,10 @@ jobs:
                 }
             }
         }
-        assert_eq!(scripts.len(), 4);
+        assert_eq!(scripts.len(), 5);
         assert!(scripts[0].contains("list=(BACKLOG.md backlog/ CLAUDE.md PROJECT.md)"));
         assert!(scripts.iter().all(|s| *s == scripts[0]));
-        for name in ["rust-ci", "t-ci"] {
+        for name in ["rust-ci", "t-ci", "node-ci"] {
             let uses = format!("lkurcak/forge/.github/workflows/{name}.yml@v1");
             assert!(local("ci.yml", &uses).unwrap().has_input("untested"));
         }
@@ -835,7 +835,7 @@ jobs:
     fn a_job_github_gave_up_on_stops_what_publishes() {
         let allowed = "case \"$r\" in success|skipped) ;; *) exit 1 ;; esac";
         let mut checked = Vec::new();
-        for file in ["rust-ci.yml", "rust-release.yml", "t-ci.yml"] {
+        for file in ["rust-ci.yml", "rust-release.yml", "t-ci.yml", "node-ci.yml"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(".github/workflows")
                 .join(file);
@@ -931,7 +931,11 @@ jobs:
     fn knows_which_workflows_skip_private_repos() {
         let uses = |name: &str| format!("lkurcak/forge/.github/workflows/{name}.yml@v1");
         assert!(local("pr.yml", &uses("pr-title")).unwrap().skips_private());
-        for (caller, name) in [("ci.yml", "rust-ci"), ("t.yml", "t-ci")] {
+        for (caller, name) in [
+            ("ci.yml", "rust-ci"),
+            ("t.yml", "t-ci"),
+            ("node.yml", "node-ci"),
+        ] {
             assert!(
                 !local(caller, &uses(name)).unwrap().skips_private(),
                 "{name}"
@@ -998,6 +1002,7 @@ jobs:
                 Some(include_str!("../.github/workflows/pr.yml")),
             ),
             (local("t.yml", &uses("t-ci")).unwrap(), None),
+            (local("node.yml", &uses("node-ci")).unwrap(), None),
         ]
     }
 
@@ -1130,7 +1135,11 @@ jobs:
         );
         // The shared workflows themselves, where they're shared from.
         assert_eq!(
-            problems("lkurcak/forge", &["rust-ci.yml", "t-ci.yml"], &[]),
+            problems(
+                "lkurcak/forge",
+                &["rust-ci.yml", "t-ci.yml", "node-ci.yml"],
+                &[]
+            ),
             Vec::<String>::new()
         );
         assert_eq!(problems("me/app", &["rust-ci.yml"], &[]).len(), 1);

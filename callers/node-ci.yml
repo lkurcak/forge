@@ -1,0 +1,23 @@
+# How a repo calls node-ci.yml, from .github/workflows/node.yml. forge checks
+# each caller's triggers against these: a caller may leave some out, but add
+# no others ($default-branch stands for the repo's default branch). The inputs
+# are described in node-ci.yml.
+name: Node
+
+on:
+  pull_request:
+  # Leave it out where a push builds an image that runs the same checks.
+  push:
+    branches: [$default-branch]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: lkurcak/forge/.github/workflows/node-ci.yml@v1
+    with:
+      # The Node the app is built with, as its Dockerfile's.
+      node-version: "24"
+      e2e: true
