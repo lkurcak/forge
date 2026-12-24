@@ -915,11 +915,11 @@ jobs:
   # daemon), which keeps its own layer cache instead of GitHub's. The build
   # arg GIT_COMMIT is the commit being built, for a Dockerfile that declares
   # it (ARG GIT_COMMIT) to tell the app, so its health check can say what's
-  # deployed. A job GitHub gives up on, finding no runner for it, is
-  # cancelled, which isn't a failure(): it's no reason to publish either.
+  # deployed. The result of a job GitHub finds no runner for is `abandoned`,
+  # which isn't a failure(), so the first step asks what each one's was.
   container:
     if: >-
-      ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.container
+      ${{ !cancelled() && !failure() && inputs.container
       && (!inputs.light || github.event_name == 'push')
       && (github.event_name != 'push'
       || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
@@ -940,6 +940,14 @@ jobs:
       PUSH: ${{ github.event_name == 'push' }}
       ALONE: ${{ inputs.light && !inputs.arm64 }}
     steps:
+      - name: Every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) exit 1 ;; esac
+          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:

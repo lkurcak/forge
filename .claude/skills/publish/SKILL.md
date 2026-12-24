@@ -58,7 +58,8 @@ input on, running `forge apply`, and cutting a release.
    `release X.Y.Z`, tag `vX.Y.Z`. The user pushes — their SSH key has a passphrase — so give
    them `git push origin main vX.Y.Z`. Then follow the run with
    `gh run watch -R lkurcak/REPO <id>`. Binaries are built before anything is published,
-   so a failed build leaves nothing half-released: fix it and re-tag.
+   so a failed build leaves nothing half-released: fix it and re-tag. If GitHub found no
+   runner for one (its page says cancelled), `gh run rerun --failed` goes on from there.
 6. **First winget version only:** the release's winget job skips with a warning, because
    the action can only update existing packages. Run `scripts/winget-new.sh REPO`, review
    the manifests it prints, then `scripts/winget-new.sh REPO --submit`. A moderator reviews

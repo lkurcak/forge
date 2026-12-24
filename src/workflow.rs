@@ -744,10 +744,14 @@ jobs:
         }
     }
 
-    /// A job GitHub finds no runner for is cancelled, not failed, so a job
-    /// that runs after skipped ones (`!failure()`) would run after it too.
+    /// The result of a job GitHub finds no runner for is `abandoned`, neither
+    /// a `failure()` nor `cancelled()`, so a job that runs after skipped ones
+    /// would run after it too. Each such job asks that what it needs
+    /// succeeded, in its condition (or that of a job it needs), or has a step
+    /// that lets nothing pass but success and skipped.
     #[test]
     fn a_job_github_gave_up_on_stops_what_publishes() {
+        let allowed = "case \"$r\" in success|skipped) ;; *) exit 1 ;; esac";
         let mut checked = Vec::new();
         for file in ["rust-ci.yml", "rust-release.yml", "t-ci.yml"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -755,18 +759,33 @@ jobs:
                 .join(file);
             let yaml: Value =
                 serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-            for (name, job) in yaml["jobs"].as_object().unwrap() {
+            let jobs = yaml["jobs"].as_object().unwrap();
+            for (name, job) in jobs {
                 let condition = job["if"].as_str().unwrap_or_default();
-                if !condition.contains("!failure()") {
+                let needs = values(&job["needs"]);
+                // Without a status function, GitHub runs it only if every job
+                // it needs succeeded.
+                let status = ["always()", "cancelled()", "failure()"];
+                if needs.is_empty() || !status.iter().any(|f| condition.contains(f)) {
                     continue;
                 }
-                let needs = values(&job["needs"]);
-                let last = needs.last().unwrap();
-                assert!(
-                    condition.contains("!contains(needs.*.result, 'cancelled')")
-                        || condition.contains(&format!("needs.{last}.result == 'success'")),
-                    "{file}'s {name} runs after a cancelled job"
-                );
+                let step = job["steps"].as_array().unwrap().iter().any(|step| {
+                    step["env"]["RESULTS"] == "${{ join(needs.*.result, ' ') }}"
+                        && step["run"].as_str().unwrap().contains(allowed)
+                });
+                let asked: Vec<&String> = needs
+                    .iter()
+                    .filter(|need| condition.contains(&format!("needs.{need}.result == 'success'")))
+                    .collect();
+                for need in &needs {
+                    let through = asked
+                        .iter()
+                        .any(|job| values(&jobs[*job]["needs"]).contains(need));
+                    assert!(
+                        step || asked.contains(&need) || through,
+                        "{file}'s {name} runs whatever became of {need}"
+                    );
+                }
                 checked.push(name.clone());
             }
         }
@@ -775,9 +794,11 @@ jobs:
             checked,
             [
                 "container",
+                "container-publish",
                 "crates-io",
                 "github-release",
                 "homebrew",
+                "ok",
                 "winget"
             ]
         );
