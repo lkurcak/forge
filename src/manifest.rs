@@ -430,6 +430,12 @@ impl Manifest {
         self.private_ci.is_some()
     }
 
+    /// The label of the runners private repos' Linux jobs run on
+    /// (`[runner]`).
+    pub fn runner_label(&self) -> Option<&str> {
+        self.runner.as_ref().map(|runner| runner.label.as_str())
+    }
+
     /// Looks up the latest release each pin should name.
     pub fn fetch_pins(&mut self, gh: &Gh) -> Result<()> {
         for (file, pin, latest) in &mut self.pins {
