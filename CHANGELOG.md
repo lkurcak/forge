@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
 ### Added
 
+- `[actions.fork-pr-contributor-approval]` keeps a public repo's policy on
+  whose pull requests from forks run workflows only once approved: with
+  `approval_policy = "all_external_contributors"`, everyone's from outside.
+  GitHub starts a repo on `first_time_contributors`.
 - With `[runner]`, `forge check` reports a private repo's own workflow
   (`own_workflows`) with a Linux job on GitHub's runners, which bills
   minutes the repo's own runner wouldn't: `runs-on: ubuntu-latest` where it
@@ -18,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A table under `[actions]` that forge doesn't know is an error. It was sent
+  to `/actions/permissions` with the keys beside it.
 - A rerun of `rust-release.yml` finishes what an earlier attempt began: it
   publishes the crates crates.io doesn't have at the version yet, and adds
   the archives a release lacks to it. Before, it failed on the first crate
@@ -432,7 +440,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/lkurcak/forge/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/lkurcak/forge/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/lkurcak/forge/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/lkurcak/forge/compare/v0.13.0...v0.14.0

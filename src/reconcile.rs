@@ -102,7 +102,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
         settings_drift(gh, mode, &base, wanted, &actual, alerts_on, &mut outcome);
     }
 
-    actions_drift(gh, mode, &base, &repo.actions, &mut outcome);
+    actions_drift(gh, mode, &base, &repo.actions, public, &mut outcome);
 
     let protected = public || manifest.private_protection;
     if protected {
@@ -400,10 +400,19 @@ fn vulnerability_alerts_drift(
     )])
 }
 
-/// The three Actions permission endpoints, each recorded on its own. The
+/// The four Actions permission endpoints, each recorded on its own. The
 /// allowlist only exists while `allowed_actions` is `selected` (GitHub answers
-/// 409 otherwise), so it's set after the permissions that make it so.
-fn actions_drift(gh: &Gh, mode: Mode, base: &str, actions: &Actions, outcome: &mut Outcome) {
+/// 409 otherwise), so it's set after the permissions that make it so. The
+/// approval policy is for public repos: a private one's forks are its own
+/// people's.
+fn actions_drift(
+    gh: &Gh,
+    mode: Mode,
+    base: &str,
+    actions: &Actions,
+    public: bool,
+    outcome: &mut Outcome,
+) {
     let path = format!("{base}/actions/permissions");
     let mut allowed = None;
     if !actions.permissions.is_empty() {
@@ -429,18 +438,21 @@ fn actions_drift(gh: &Gh, mode: Mode, base: &str, actions: &Actions, outcome: &m
         outcome.record(result);
     }
 
-    if !actions.workflow.is_empty() {
-        let path = format!("{path}/workflow");
+    for (table, wanted, applies) in [
+        ("workflow", &actions.workflow, true),
+        (
+            "fork-pr-contributor-approval",
+            &actions.fork_approval,
+            public,
+        ),
+    ] {
+        if !applies || wanted.is_empty() {
+            continue;
+        }
+        let path = format!("{path}/{table}");
         let result = gh.get(&path).and_then(|actual| {
-            object_drift(
-                gh,
-                mode,
-                "actions.workflow",
-                &actions.workflow,
-                &actual,
-                "PUT",
-                &path,
-            )
+            let label = format!("actions.{table}");
+            object_drift(gh, mode, &label, wanted, &actual, "PUT", &path)
         });
         outcome.record(result);
     }
@@ -999,8 +1011,8 @@ mod tests {
         let list = "repos/me/app/actions/permissions/selected-actions";
         let actions = Actions {
             permissions: map(json!({ "allowed_actions": "selected" })),
-            workflow: Map::new(),
             allowlist: map(json!({ "github_owned_allowed": true })),
+            ..Actions::default()
         };
         let fake = Fake::new(&[
             (permissions, json!({ "allowed_actions": "all" })),
@@ -1008,7 +1020,7 @@ mod tests {
         ]);
         let run = |actions: &Actions, mode| {
             let mut outcome = Outcome::default();
-            actions_drift(&fake.gh(), mode, BASE, actions, &mut outcome);
+            actions_drift(&fake.gh(), mode, BASE, actions, true, &mut outcome);
             assert_eq!(outcome.errors, Vec::<String>::new());
             (outcome.drift.len(), outcome.skipped.len(), fake.asked())
         };
@@ -1037,6 +1049,41 @@ mod tests {
         assert_eq!(
             run(&unselected, APPLY),
             (0, 1, vec![format!("GET {permissions}")])
+        );
+    }
+
+    #[test]
+    fn only_public_repos_have_forks_to_approve() {
+        let path = "repos/me/app/actions/permissions/fork-pr-contributor-approval";
+        let actions = Actions {
+            fork_approval: map(json!({ "approval_policy": "all_external_contributors" })),
+            ..Actions::default()
+        };
+        let fake = Fake::new(&[(
+            path,
+            json!({ "approval_policy": "first_time_contributors" }),
+        )]);
+        let run = |public| {
+            let mut outcome = Outcome::default();
+            actions_drift(&fake.gh(), APPLY, BASE, &actions, public, &mut outcome);
+            assert_eq!(outcome.errors, Vec::<String>::new());
+            (outcome.drift, fake.asked())
+        };
+        assert_eq!(run(false), (vec![], vec![]));
+        let (drift, asked) = run(true);
+        assert_eq!(
+            drift,
+            [
+                "actions.fork-pr-contributor-approval.approval_policy: expected \
+                 \"all_external_contributors\", found \"first_time_contributors\""
+            ]
+        );
+        assert_eq!(
+            asked,
+            [
+                format!("GET {path}"),
+                format!(r#"PUT {path} {{"approval_policy":"all_external_contributors"}}"#),
+            ]
         );
     }
 

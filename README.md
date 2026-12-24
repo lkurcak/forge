@@ -102,6 +102,10 @@ rulesets = ["protect-default-branch"]
   actions may), `[actions.workflow]` to `/actions/permissions/workflow` (the
   `GITHUB_TOKEN`'s defaults), and `[actions.selected-actions]` to the
   allowlist, checked while `allowed_actions` is `selected`.
+  `[actions.fork-pr-contributor-approval]` says whose pull requests from
+  forks run no workflow until someone with write access approves it, on
+  public repos: `approval_policy = "all_external_contributors"` is everyone's
+  from outside, where GitHub's default is `first_time_contributors`.
 - `rulesets = [...]` names rulesets, applied as repository rulesets. Private
   repos only get theirs with `private_protection = true` at the top level,
   since rulesets there need GitHub Pro (or Team, for an organization): the
