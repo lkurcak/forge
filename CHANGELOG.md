@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `node-ci.yml`, a shared workflow for the apps built with npm: it installs
+  the lockfile's packages and runs the repo's `build` and `test` scripts
+  and, with `e2e: true`, `test:e2e`, Playwright's tests, for which it
+  installs Chromium. `node-version` says which Node.
+
 ## [0.17.0] - 2026-12-24
 
 ### Added

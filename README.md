@@ -269,6 +269,13 @@ moves along with compatible changes:
 - [`t-ci.yml`](.github/workflows/t-ci.yml): checks repos written in
   [T](https://github.com/lkurcak/t-lang), and skips the same changes as
   `rust-ci.yml`.
+- [`node-ci.yml`](.github/workflows/node-ci.yml): checks apps built with
+  npm, by the scripts in their package.json: `npm run build`, `npm test`
+  and, with `e2e: true`, `npm run test:e2e`, Playwright's tests in its
+  Chromium. It skips the same changes as `rust-ci.yml`. The scripts say what
+  is checked, so `build` should type-check too. Chromium's libraries come
+  from apt: a self-hosted runner needs Ubuntu or Debian, and `sudo` without
+  a password.
 
 [`callers/`](callers) has an example call of each, and each workflow's
 inputs say what they do.
@@ -416,10 +423,10 @@ in image-viewer.
 
 The `require-ci` ruleset requires the check `ci / ok`. `rust-ci.yml` ends
 with it: it passes only if every other job passed or was skipped, whichever
-ones a repo's inputs turn on. `t-ci.yml` is that one job. So call them from
-a job named `ci`. With it, and the `allow_auto_merge` setting, `gh pr merge
---auto` merges a PR once all of CI is green. On private repos it needs
-`private_protection = true`, and so GitHub Pro.
+ones a repo's inputs turn on. `t-ci.yml` and `node-ci.yml` are that one job.
+So call them from a job named `ci`. With it, and the `allow_auto_merge`
+setting, `gh pr merge --auto` merges a PR once all of CI is green. On private
+repos it needs `private_protection = true`, and so GitHub Pro.
 
 ### Releasing a version bump
 
