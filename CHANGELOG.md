@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A rerun of `rust-release.yml` finishes what an earlier attempt began: it
+  publishes the crates crates.io doesn't have at the version yet, and adds
+  the archives a release lacks to it. Before, it failed on the first crate
+  that was there. An archive the release has stays as it is.
+
+### Fixed
+
+- `rust-release.yml` still published a release without the archive of a
+  target GitHub found no runner to build, as 0.16.0's macOS one, and
+  `rust-ci.yml` would have published an image without such a test: the
+  result of that job is `abandoned`, which GitHub doesn't document, not
+  `cancelled`, which 0.16.0 looks for. What publishes now asks that the jobs
+  before it succeeded. Rerun the failed jobs, and the release goes on.
+
 ## [0.16.0] - 2026-12-23
 
 ### Changed
