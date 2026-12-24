@@ -19,10 +19,11 @@ says what it ships:
 
 forge reads that call. Each input set to true counts as a tag in the manifest
 (`forge.toml` in lkurcak/forge-config, cloned at `~/repos/forge-config` on the server and
-`~/repos/tooling/forge-config` on the PC), so `forge apply` sets up what it needs (the tap App secrets, `WINGET_PAT`, the `release`
-environment), and `forge check` reports what's missing, including whether each channel
-has the latest release (open PRs show as `pending`). Adding a channel means turning an
-input on, running `forge apply`, and cutting a release.
+`~/repos/tooling/forge-config` on the PC), so `forge apply` sets up what it needs (the tap
+App secrets, `WINGET_PAT`, the `release` environment), and `forge check` reports what's
+missing, including whether each channel has the latest release (open PRs show as
+`pending`). Adding a channel means turning an input on, running `forge apply`, and cutting
+a release.
 
 ## Steps
 
