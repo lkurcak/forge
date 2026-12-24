@@ -289,19 +289,16 @@ impl Gh {
     /// GETs `path`, from the cache if GitHub says that still holds, or not at
     /// all where another repo's answer says GitHub would refuse the token.
     fn read(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
-        let Some((repo, kind)) = of_repo(path) else {
+        let Some((repo, what)) = of_repo(path) else {
             let body = self.fetch(path, accept)?;
             self.learn_visibility(path, &body);
             return Ok(body);
         };
-        let kind = self.reads(kind);
+        let kind = self.reads(what);
         let private = lock(&self.private).get(repo).copied();
         let answer = match private {
             Some(true) => self.first(&kind.private, path, accept),
-            // Waits for a private repo's first read, if one is on its way.
-            Some(false) if matches!(*lock(&kind.private), Reach::Refused(_)) => {
-                self.first(&kind.public, path, accept)
-            }
+            Some(false) if self.private_refused(what) => self.first(&kind.public, path, accept),
             _ => self.fetch(path, accept),
         };
         let mut met = lock(&kind.met);
@@ -320,6 +317,15 @@ impl Gh {
             }
             Err(None) => answer,
         }
+    }
+
+    /// Whether a private repo refused the token `kind`, or what `kind` is
+    /// under: only public repos are asked for the policy on their forks'
+    /// pull requests, and `actions/permissions` above it tells. Waits for a
+    /// private repo's first read, if one is on its way.
+    fn private_refused(&self, kind: &str) -> bool {
+        std::iter::successors(Some(kind), |k| Some(k.rsplit_once('/')?.0))
+            .any(|kind| matches!(*lock(&self.reads(kind).private), Reach::Refused(_)))
     }
 
     /// What the token met of `kind` so far.
@@ -921,6 +927,23 @@ mod tests {
         assert_eq!(asked_of(&fake, "environments"), ["a", "p", "q"]);
         let environments = unread("environments", "actions=read", &["a", "b"]);
         assert_eq!(gh.unread(), [environments]);
+    }
+
+    #[test]
+    fn what_only_public_repos_have_is_refused_as_whats_above_it() {
+        const ABOVE: &str = "actions/permissions";
+        const POLICY: &str = "actions/permissions/fork-pr-contributor-approval";
+        let (fake, gh) = repos(&["a"], &["p", "q", "r"]);
+        refuse(&fake, &["a"], ABOVE, "administration=read");
+        refuse(&fake, &["p", "q", "r"], POLICY, "administration=read");
+        assert!(!may_read(&gh, "a", ABOVE));
+        assert_eq!(asked_of(&fake, ABOVE), ["a"]);
+        for repo in ["p", "q", "r"] {
+            assert!(!may_read(&gh, repo, POLICY));
+        }
+        assert_eq!(asked_of(&fake, POLICY), ["p"]);
+        let refused = [ABOVE, POLICY].map(|what| unread(what, "administration=read", &[]));
+        assert_eq!(gh.unread(), refused);
     }
 
     #[test]

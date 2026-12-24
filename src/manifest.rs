@@ -244,6 +244,9 @@ pub struct Actions {
     pub permissions: Map<String, Value>,
     /// `[actions.workflow]`: what workflows' `GITHUB_TOKEN` may do.
     pub workflow: Map<String, Value>,
+    /// `[actions.fork-pr-contributor-approval]`: whose pull requests from
+    /// forks run workflows only once approved, for public repos.
+    pub fork_approval: Map<String, Value>,
     /// `[actions.selected-actions]`: the allowlist, used while
     /// `allowed_actions` is `selected`.
     pub allowlist: Map<String, Value>,
@@ -643,6 +646,7 @@ impl Actions {
         let own = Self::split(own)?;
         actions.permissions.extend(own.permissions);
         actions.workflow.extend(own.workflow);
+        actions.fork_approval.extend(own.fork_approval);
         actions.allowlist.extend(own.allowlist);
         Ok(actions)
     }
@@ -654,10 +658,17 @@ impl Actions {
             Some(_) => bail!("actions.{key} must be a table"),
         };
         let workflow = table("workflow")?;
+        let fork_approval = table("fork-pr-contributor-approval")?;
         let allowlist = table("selected-actions")?;
+        // The endpoint itself takes no tables, so one left over is a typo, or
+        // for a newer forge.
+        if let Some((key, _)) = permissions.iter().find(|(_, value)| value.is_object()) {
+            bail!("actions.{key}: forge knows no such table");
+        }
         Ok(Self {
             permissions,
             workflow,
+            fork_approval,
             allowlist,
         })
     }
@@ -894,6 +905,7 @@ mod tests {
         let top = map(json!({
             "allowed_actions": "selected",
             "workflow": { "default_workflow_permissions": "read" },
+            "fork-pr-contributor-approval": { "approval_policy": "first_time_contributors" },
             "selected-actions": { "patterns_allowed": ["a/*"] },
         }));
         let own = map(json!({ "workflow": { "can_approve_pull_request_reviews": true } }));
@@ -909,6 +921,17 @@ mod tests {
                 "can_approve_pull_request_reviews": true,
             }))
         );
+        assert_eq!(
+            actions.fork_approval["approval_policy"],
+            "first_time_contributors"
+        );
         assert_eq!(actions.allowlist["patterns_allowed"], json!(["a/*"]));
+
+        let typo = map(json!({ "fork-pr-approval": { "approval_policy": "x" } }));
+        let err = Actions::merge(typo, Map::new()).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "actions.fork-pr-approval: forge knows no such table"
+        );
     }
 }
