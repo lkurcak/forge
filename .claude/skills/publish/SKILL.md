@@ -18,11 +18,12 @@ says what it ships:
 | `winget` | Builds `WINGET_TARGETS` (x64 + arm64 Windows) and submits `{owner}.{repo}` to winget-pkgs |
 
 forge reads that call. Each input set to true counts as a tag in the manifest
-(`forge.toml` in lkurcak/forge-config, cloned at `~/repos/tooling/forge-config`), so
-`forge apply` sets up what it needs (the tap App secrets, `WINGET_PAT`, the `release`
-environment), and `forge check` reports what's missing, including whether each channel
-has the latest release (open PRs show as `pending`). Adding a channel means turning an
-input on, running `forge apply`, and cutting a release.
+(`forge.toml` in lkurcak/forge-config, cloned at `~/repos/forge-config` on the server and
+`~/repos/tooling/forge-config` on the PC), so `forge apply` sets up what it needs (the tap
+App secrets, `WINGET_PAT`, the `release` environment), and `forge check` reports what's
+missing, including whether each channel has the latest release (open PRs show as
+`pending`). Adding a channel means turning an input on, running `forge apply`, and cutting
+a release.
 
 ## Steps
 
@@ -53,13 +54,23 @@ input on, running `forge apply`, and cutting a release.
 4. **Run `forge apply REPO`** once the `release.yml` change is on the default branch. It
    sets the secrets, variables and environment the inputs need. `forge check REPO` then
    shows only release-side problems.
-5. **Release.** Bump the version in `Cargo.toml` (and `Cargo.lock`), add a CHANGELOG entry
-   only for user-visible changes (new binaries or platforms count; CI changes don't), commit
-   `release X.Y.Z`, tag `vX.Y.Z`. The user pushes — their SSH key has a passphrase — so give
-   them `git push origin main vX.Y.Z`. Then follow the run with
-   `gh run watch -R lkurcak/REPO <id>`. Binaries are built before anything is published,
-   so a failed build leaves nothing half-released: fix it and re-tag. If GitHub found no
-   runner for one (its page says cancelled), `gh run rerun --failed` goes on from there.
+5. **Release.** The default branch takes pull requests only, so a release starts as one: bump
+   the version in `Cargo.toml` (and `Cargo.lock`), and add a CHANGELOG entry only for
+   user-visible changes (new binaries or platforms count; CI changes don't). Title it
+   `chore: release X.Y.Z`, and land it with `forge land`, run in the background. Then, by
+   the triggers in the repo's `release.yml`:
+   - Pushes to the default branch too (forge's, tend's): landing it was the release. The
+     shared workflow tags the merge commit and starts a run on the tag.
+   - Tags alone (gud's): tag the merge commit, `git tag vX.Y.Z COMMIT`, and
+     `git push origin vX.Y.Z`. Not before it's merged: verify refuses a tag that isn't on
+     the default branch.
+
+   Wait for the run on the tag in the background too:
+   `timeout 3600 gh run watch ID -R lkurcak/REPO --interval 30 --exit-status`. Binaries are
+   built before anything is published, so a failed build leaves nothing half-released. Its
+   tag stays, as `protect-release-tags` lets nobody move or delete one: fix the build, and
+   release the next patch version. If GitHub found no runner for a build (its page says
+   cancelled), nothing needs fixing: `gh run rerun ID --failed` goes on from there.
 6. **First winget version only:** the release's winget job skips with a warning, because
    the action can only update existing packages. Run `scripts/winget-new.sh REPO`, review
    the manifests it prints, then `scripts/winget-new.sh REPO --submit`. A moderator reviews
@@ -71,10 +82,26 @@ input on, running `forge apply`, and cutting a release.
 
 ## Changing the shared workflow
 
-Callers use `@v1`, a moving tag. For compatible changes, commit and move the tag
-(`git tag -f v1`; the user runs `git push origin main && git push -f origin v1`). For an
-incompatible change (renamed or removed input), point the workflow's entry in the
-manifest's `[workflows]` at `v2`; `forge check` then lists every repo still calling `v1`, to migrate one by one.
+Callers use `@v1`, a moving tag. A compatible change lands by pull request, like any other,
+and then `v1` moves to its merge commit, which every caller's next run takes:
+
+```sh
+git fetch origin
+git ls-remote origin refs/tags/v1   # OLD: keep it, to go back to
+git tag -f v1 COMMIT
+git push --force-with-lease=refs/tags/v1:OLD origin refs/tags/v1
+```
+
+A pull request's own checks run at `@v1`, so they don't try the change. Once `v1` has moved,
+try `rust-release.yml` where there's nothing left to publish, on auburn's latest release:
+`gh workflow run release.yml -R lkurcak/auburn --ref vX.Y.Z`. It has no binaries; a whole
+`gh run rerun ID` of forge's latest release builds them too, and should fail only at
+`homebrew`, as the formula is bumped already. A whole rerun takes `v1` as it is now, but
+`--failed` keeps the commit the run started with.
+
+For an incompatible change (renamed or removed input), point the workflow's entry in the
+manifest's `[workflows]` at `v2`; `forge check` then lists every repo still calling `v1`, to
+migrate one by one.
 
 Targets are the workflow's `{INPUT}_TARGETS` env lists, which forge reads too. Runners per
 target are picked in its `verify` job; a new target may need a line there.
