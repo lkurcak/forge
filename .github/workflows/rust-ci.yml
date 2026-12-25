@@ -8,8 +8,9 @@ name: Rust CI
 # Pull requests test the branch merged into main as it was then; the push run
 # tests what actually landed, which also covers direct pushes and is what the
 # release workflow relies on. The weekly run catches new stable Rust breaking
-# a repo nobody touched. A newer run of the same ref cancels an older one,
-# but for pushes with `macos: releases` (below).
+# a repo nobody touched. A newer run of the same event on the same ref cancels
+# an older one, so a push leaves the weekly run be, which may test what pushes
+# don't (`macos: releases`, below).
 #
 # Rust versions come from the repo, not from here: with `msrv: true`, the
 # MSRV job tests Cargo.toml's rust-version, with that toolchain. Writing the
@@ -60,20 +61,20 @@ name: Rust CI
 # each builds the tests. Windows, the MSRV job and light's one job run every
 # test in one job.
 #
-# macOS's runners are GitHub's scarcest, and a repo whose pull requests
-# shouldn't wait for them can test macOS on those that release alone:
+# macOS's runners are GitHub's scarcest: a job can wait an hour for one, or be
+# canceled for getting none, and its run then fails with nothing wrong. A repo
+# whose pull requests and pushes shouldn't wait for them can test macOS once a
+# week, and on what it releases:
 #
 #   with:
 #     macos: releases
 #
-# A pull request then runs macOS's jobs only if it changes the version
-# rust-release.yml releases, the first published crate's (the first crate's,
-# if none is published), as `cargo metadata` reads it before the pull request
-# and after; one that changes no Cargo.toml doesn't, and one it can't tell
-# does. Pushes, the weekly run and manual runs test macOS as before, so a
-# problem on macOS alone shows on the default branch, or holds up the next
-# release: there a push's run isn't cancelled by the next push's, but runs to
-# its end beside it.
+# The weekly run and manual runs then test macOS, and a pull request only if it
+# changes the version rust-release.yml releases, the first published crate's
+# (the first crate's, if none is published), as `cargo metadata` reads it
+# before the pull request and after; one that changes no Cargo.toml doesn't,
+# and one it can't tell does. Pushes don't, so a problem on macOS alone shows
+# in the next weekly run, or holds up the next release.
 #
 # A slow test that makes what it could take from its last run instead, as
 # t-lang's `compiled` has the C compiler make a program of each of its test
@@ -338,23 +339,19 @@ on:
         default: false
       macos:
         description: >-
-          Which runs test macOS: `always`, or `releases`, for a repo whose
-          pull requests shouldn't wait for macOS's runners: a pull request
-          tests it only if it changes the version rust-release.yml releases,
-          and pushes, scheduled and manual runs as before, a push's run not
-          cancelled by the next push's. Light and container test on Linux
-          alone either way. See the header.
+          Which runs test macOS: `always`, all of them, or `releases`, for a
+          repo that shouldn't wait for macOS's runners: scheduled and manual
+          runs, and a pull request that changes the version rust-release.yml
+          releases, but no push. Light and container test on Linux alone
+          either way. See the header.
         type: string
         default: always
 
-# With `macos: releases`, each push's run has a group of its own, so the next
-# push doesn't cancel it (see the header). Not with a container, whose push
-# runs publish `latest`: an older one finishing last would publish it.
+# The event is in the group so that a push doesn't cancel the weekly run (see
+# the header). Only a push's run publishes an image, and the next push's
+# cancels it, so an older one never finishes last and publishes `latest`.
 concurrency:
-  group: >-
-    ci-${{ github.workflow }}-${{ github.ref }}${{ inputs.macos == 'releases'
-    && !inputs.container && github.event_name == 'push'
-    && format('-{0}', github.sha) || '' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -448,8 +445,9 @@ jobs:
           CONTAINER: ${{ inputs.container }}
         run: |
           # Prints macos=false with a container, which tests on Linux alone,
-          # and with `macos: releases` on a pull request that leaves the
-          # version as it was; macos=true otherwise, and when it can't tell.
+          # and with `macos: releases` on a push, and on a pull request that
+          # leaves the version as it was; macos=true otherwise, and when it
+          # can't tell.
           # The version is rust-release.yml's: the first published crate's,
           # or the first crate's if none is published.
           set -uo pipefail
@@ -489,13 +487,16 @@ jobs:
           if [[ "$CONTAINER" == true ]]; then
             echo "A container tests on Linux alone"
             macos=false
-          elif [[ "$MACOS" == always || "$GITHUB_EVENT_NAME" != pull_request ]]; then
+          elif [[ "$MACOS" == always ]]; then
             macos=true
-          elif releases; then
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            echo "A push leaves macOS to the weekly run and the next release"
+            macos=false
+          elif [[ "$GITHUB_EVENT_NAME" != pull_request ]] || releases; then
             echo "So it tests macOS"
             macos=true
           else
-            echo "So it leaves macOS to the push that lands it"
+            echo "So it leaves macOS to the weekly run and the next release"
             macos=false
           fi
           echo "macos=$macos" >>"$GITHUB_OUTPUT"

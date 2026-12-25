@@ -15,7 +15,8 @@ jobs:
   ci:
     uses: lkurcak/forge/.github/workflows/rust-ci.yml@v1
     with:
-      # Pull requests don't wait for macOS's runners unless they release, and
-      # a change to a skill alone, which no check reads, skips the checks.
+      # Nothing waits for macOS's runners but the weekly run and the pull
+      # requests that release, and a change to a skill alone, which no check
+      # reads, skips the checks.
       macos: releases
       untested: .claude/
