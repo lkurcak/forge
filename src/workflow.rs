@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 
 use crate::gh::Gh;
 use crate::manifest::RUNNER_VARIABLE;
+use crate::yaml;
 
 pub struct SharedWorkflow {
     /// The file's stem, which is also the tag of every repo calling it.
@@ -254,8 +255,7 @@ impl SharedWorkflow {
     pub fn parse(caller: &str, uses: &str, text: &str, example: Option<&str>) -> Result<Self> {
         let reference = Reference::parse(uses)?;
         let path = uses.split_once('@').map_or(uses, |(path, _)| path);
-        let yaml: Value =
-            serde_yaml_ng::from_str(text).with_context(|| format!("parsing {uses}"))?;
+        let yaml = yaml::parse(text).with_context(|| format!("parsing {uses}"))?;
         let mut permissions = Permissions::parse(&yaml["permissions"]).unwrap_or_default();
         for job in yaml["jobs"]
             .as_object()
@@ -272,7 +272,7 @@ impl SharedWorkflow {
             .is_some_and(|jobs| !jobs.is_empty() && jobs.values().all(skips_private));
         let triggers = example
             .map(|example| {
-                let yaml: Value = serde_yaml_ng::from_str(example)
+                let yaml = yaml::parse(example)
                     .with_context(|| format!("parsing callers/{}.yml", reference.name()))?;
                 anyhow::Ok(yaml["on"].clone())
             })
@@ -341,7 +341,7 @@ impl SharedWorkflow {
     }
 
     pub(crate) fn parse_call(&self, text: &str) -> Result<Option<Call>> {
-        let yaml: Value = serde_yaml_ng::from_str(text)?;
+        let yaml = yaml::parse(text)?;
         let calls: Vec<(&Value, &str)> = yaml["jobs"]
             .as_object()
             .into_iter()
@@ -541,8 +541,7 @@ fn skips_private(job: &Value) -> bool {
 /// labeled `home`. macOS, Windows and arm64 jobs have to, and a label only
 /// known as the workflow runs (another job's output, an input) can't be told.
 pub fn billed_jobs(file: &str, text: &str, home: &str) -> Result<Vec<String>> {
-    let yaml: Value = serde_yaml_ng::from_str(text)
-        .with_context(|| format!("parsing .github/workflows/{file}"))?;
+    let yaml = yaml::parse(text).with_context(|| format!("parsing .github/workflows/{file}"))?;
     Ok(yaml["jobs"]
         .as_object()
         .into_iter()
@@ -777,8 +776,7 @@ jobs:
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(".github/workflows")
                 .join(file);
-            let yaml: Value =
-                serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let yaml = yaml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
             for job in yaml["jobs"].as_object().unwrap().values() {
                 for step in job["steps"].as_array().unwrap() {
                     if step["id"] == "changes" {
@@ -802,7 +800,7 @@ jobs:
     #[test]
     fn a_push_that_leaves_the_image_alone_publishes_nothing() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
-        let yaml: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let yaml = yaml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         for (job, id, asks) in [
             (
                 "container",
@@ -839,8 +837,7 @@ jobs:
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(".github/workflows")
                 .join(file);
-            let yaml: Value =
-                serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let yaml = yaml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
             let jobs = yaml["jobs"].as_object().unwrap();
             for (name, job) in jobs {
                 let condition = job["if"].as_str().unwrap_or_default();
@@ -891,7 +888,7 @@ jobs:
     #[test]
     fn ok_waits_for_every_job() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
-        let yaml: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let yaml = yaml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         let jobs = yaml["jobs"].as_object().unwrap();
         let needs = values(&jobs["ok"]["needs"]);
         let others: Vec<&String> = jobs.keys().filter(|job| *job != "ok").collect();
