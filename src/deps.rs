@@ -7,6 +7,8 @@
 //! and all, for the next run. A path dependency leading out of the repo, like
 //! `../../libs/x`, is cloned from the owner's repo named like its last part,
 //! to where the path expects it.
+//!
+//! It also names the crates each repo locks that nobody maintains any more.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -24,6 +26,7 @@ use crate::gh::{Gh, NewPr, Status};
 use crate::http::says;
 use crate::manifest::{Manifest, Repo};
 use crate::progress::Progress;
+use crate::unmaintained::{self, Advisories, Unmaintained};
 
 /// The branch forge's PR comes from.
 pub const BRANCH: &str = "forge/deps";
@@ -71,17 +74,23 @@ struct Target {
 
 enum Plan {
     Update(Target),
-    /// Left alone, and why.
-    Skip(String),
+    /// Left alone, and why. With its Cargo.lock, unless the repo is archived
+    /// and nothing can be done about what's in there.
+    Skip {
+        why: String,
+        lock: Option<String>,
+    },
     /// No Cargo.lock at the root, so nothing to update.
     NoLock,
 }
 
-/// What `cargo update` changed, and what it couldn't.
+/// What `cargo update` changed, what it couldn't, and which crates locked now
+/// are unmaintained.
 #[derive(Default, Debug, PartialEq, Eq)]
 struct Update {
     changes: Vec<Change>,
     held: Vec<Held>,
+    unmaintained: Vec<Unmaintained>,
 }
 
 /// A crate whose locked version changed: `None` on one side when it was
@@ -129,12 +138,30 @@ pub fn run(
         |i, plan| plans[i] = Some(plan),
     );
 
+    let root = cache.join("repos");
     let mut failed = false;
+    // The updates go on without them.
+    let advisories = fetch_advisories(gh, &root).unwrap_or_else(|err| {
+        failed = true;
+        println!("! {}\n    error: {err:#}", unmaintained::DATABASE.0);
+        Advisories::default()
+    });
+
     let mut targets = Vec::new();
     for (repo, plan) in repos.iter().zip(plans) {
         match plan.expect("every repo is planned") {
             Ok(Plan::Update(target)) => targets.push((repo.name.as_str(), target)),
-            Ok(Plan::Skip(why)) => println!("- {}: {why}", repo.name),
+            Ok(Plan::Skip { why, lock }) => {
+                let found = lock.map_or_else(|| Ok(Vec::new()), |lock| advisories.find(&lock));
+                let text = found.map_or_else(
+                    |err| {
+                        failed = true;
+                        format!("\n    error: {err:#}")
+                    },
+                    |found| unmaintained_lines(&found),
+                );
+                println!("- {}: {why}{text}", repo.name);
+            }
             Ok(Plan::NoLock) if named => println!("- {}: no Cargo.lock at the root", repo.name),
             Ok(Plan::NoLock) => {}
             Err(err) => {
@@ -144,14 +171,13 @@ pub fn run(
         }
     }
 
-    let root = cache.join("repos");
     let logs = cache.join("logs");
     let lines: Vec<&str> = targets.iter().map(|(name, _)| *name).collect();
     let progress = Progress::new(&lines);
     for (i, (name, target)) in targets.iter().enumerate() {
         progress.start(i);
         let log = logs.join(format!("{name}.log"));
-        let result = update(gh, target, &root, &log, dry_run);
+        let result = update(gh, target, &advisories, &root, &log, dry_run);
         let (mark, text) = match &result {
             Ok((update, done)) => report(update, done),
             Err(err) => ("!", format!("\n    error: {err:#}")),
@@ -171,15 +197,21 @@ pub fn run(
 /// Whether and how to update `repo`, from what the API says of it.
 fn plan(gh: &Gh, manifest: &Manifest, repo: &Repo, named: bool) -> Result<Plan> {
     let full = format!("{}/{}", manifest.owner, repo.name);
-    if gh.file(&full, "Cargo.lock", None)?.is_none() {
+    let Some(lock) = gh.file(&full, "Cargo.lock", None)? else {
         return Ok(Plan::NoLock);
-    }
+    };
     let info = gh.get(&format!("repos/{full}"))?;
     if info["archived"] == true {
-        return Ok(Plan::Skip(crate::reconcile::ARCHIVED.to_owned()));
+        return Ok(Plan::Skip {
+            why: crate::reconcile::ARCHIVED.to_owned(),
+            lock: None,
+        });
     }
     if let Some(url) = gh.open_pr_from(&full, BRANCH)? {
-        return Ok(Plan::Skip(format!("{url} is still open")));
+        return Ok(Plan::Skip {
+            why: format!("{url} is still open"),
+            lock: Some(lock),
+        });
     }
     if !named
         && let Some(tag) = repo
@@ -188,9 +220,10 @@ fn plan(gh: &Gh, manifest: &Manifest, repo: &Repo, named: bool) -> Result<Plan> 
             .find(|t| manifest.deps.alerts_only.contains(t))
         && !has_alerts(gh, &full)?
     {
-        return Ok(Plan::Skip(format!(
-            "tagged {tag}, and no open Dependabot alerts"
-        )));
+        return Ok(Plan::Skip {
+            why: format!("tagged {tag}, and no open Dependabot alerts"),
+            lock: Some(lock),
+        });
     }
     Ok(Plan::Update(Target {
         branch: info["default_branch"]
@@ -211,11 +244,20 @@ fn has_alerts(gh: &Gh, repo: &str) -> Result<bool> {
     }
 }
 
+/// Clones or refreshes `RustSec`'s advisories, and reads them.
+fn fetch_advisories(gh: &Gh, root: &Path) -> Result<Advisories> {
+    let (repo, branch) = unmaintained::DATABASE;
+    let dir = root.join(repo);
+    checkout(gh, repo, branch, &dir)?;
+    Advisories::read(&dir)
+}
+
 /// Clones or refreshes the repo, updates Cargo.lock, checks it, and opens the
 /// PR.
 fn update(
     gh: &Gh,
     target: &Target,
+    advisories: &Advisories,
     root: &Path,
     log: &Path,
     dry_run: bool,
@@ -239,6 +281,13 @@ fn update(
     update.held.retain(|h| direct.contains(&h.name));
 
     let after = fs::read_to_string(&lock).context("reading Cargo.lock")?;
+    update.unmaintained = advisories.find(&after)?;
+    if !update.unmaintained.is_empty() {
+        let built = built(&dir)?;
+        update
+            .unmaintained
+            .retain(|u| built.contains(&(u.name.clone(), u.version.clone())));
+    }
     if before == after.as_bytes() {
         return Ok((update, Done::UpToDate));
     }
@@ -303,7 +352,17 @@ fn report(update: &Update, done: &Done) -> (&'static str, String) {
         )
         .expect("writing to a String");
     }
+    text.push_str(&unmaintained_lines(&update.unmaintained));
     (mark, text)
+}
+
+/// A line for each unmaintained crate, to follow a repo's own.
+fn unmaintained_lines(found: &[Unmaintained]) -> String {
+    let mut text = String::new();
+    for unmaintained in found {
+        write!(text, "\n    {unmaintained}").expect("writing to a String");
+    }
+    text
 }
 
 /// The PR's description: what changed, and what Cargo.toml holds back.
@@ -563,6 +622,46 @@ fn direct_dependencies(dir: &Path) -> Result<BTreeSet<String>> {
         .collect())
 }
 
+/// The packages some build of the workspace takes, on any target and with any
+/// features, each with its version. Cargo.lock may hold more: optional
+/// dependencies nothing turns on.
+fn built(dir: &Path) -> Result<BTreeSet<(String, String)>> {
+    let args = [
+        "tree",
+        "--workspace",
+        "--all-features",
+        "--target",
+        "all",
+        "--edges",
+        "normal,build,dev",
+        "--prefix",
+        "none",
+        "--locked",
+    ];
+    let out = cargo(dir, &args).output().context("running cargo")?;
+    if !out.status.success() {
+        bail!(
+            "cargo tree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(parse_tree(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The packages in `cargo tree --prefix none`'s output, whose lines are like
+/// `serde_derive v1.0.230 (proc-macro) (*)`.
+fn parse_tree(output: &str) -> BTreeSet<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let name = words.next()?;
+            let version = words.next()?.strip_prefix('v')?;
+            Some((name.to_owned(), version.to_owned()))
+        })
+        .collect()
+}
+
 /// What `cargo update --verbose` reports on stderr: `Updating a v1 -> v2`,
 /// `Adding`, `Removing`, `Downgrading`, and `Unchanged a v1 (available: v2)`
 /// for one its requirement holds back.
@@ -657,7 +756,30 @@ note: to see how you depend on a package, run `cargo tree --invert <dep>@<ver>`
                     held("itoa", "1.0.18", "1.0.19"),
                     held("semver", "0.11.0", "1.0.28"),
                 ],
+                unmaintained: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn reads_cargo_tree() {
+        let output = "app v0.1.0 (/home/me/app)
+serde_derive v1.0.230 (proc-macro)
+toml v1.2.3+spec-1.1.0
+
+core v0.1.0 (/home/me/app/core)
+toml v1.2.3+spec-1.1.0 (*)
+";
+        let built = parse_tree(output);
+        let built: Vec<_> = built.iter().map(|(n, v)| (&n[..], &v[..])).collect();
+        assert_eq!(
+            built,
+            [
+                ("app", "0.1.0"),
+                ("core", "0.1.0"),
+                ("serde_derive", "1.0.230"),
+                ("toml", "1.2.3+spec-1.1.0"),
+            ]
         );
     }
 
@@ -727,6 +849,7 @@ e = { path = "../e" }
                 locked: "0.11.0".to_owned(),
                 available: "1.0.28".to_owned(),
             }],
+            unmaintained: Vec::new(),
         };
         let body = body(&update);
         assert!(body.contains("| anyhow | 1.0.90 | 1.0.104 |"), "{body}");

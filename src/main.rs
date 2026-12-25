@@ -17,6 +17,7 @@ mod reconcile;
 mod release;
 mod runs;
 mod stale;
+mod unmaintained;
 mod web;
 mod workflow;
 
@@ -88,7 +89,8 @@ enum Command {
     },
     /// Update each Rust repo's Cargo.lock to the newest versions its
     /// Cargo.toml allows, and open a PR with it once clippy and the tests
-    /// pass on this machine.
+    /// pass on this machine. Also names the crates it holds that nobody
+    /// maintains any more, by rustsec.org's advisories.
     ///
     /// Repos are cloned into forge's cache directory, and kept there with
     /// their build cache for the next run.
