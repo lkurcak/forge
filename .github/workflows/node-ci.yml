@@ -5,10 +5,15 @@ name: Node CI
 # this repo. Triggers can't be shared, so they live there: a caller may leave
 # some out but add no others, which forge checks.
 #
-# The repo's own package.json says what each check is: `npm run build`, which
-# type-checks too (`tsc -b && vite build`, say), then `npm test`, and with
-# `e2e: true`, `npm run test:e2e`, Playwright's tests of what was built. The
-# packages are the lockfile's (`npm ci`).
+# The repo's own package.json says what each check is: `npm run knip`, which
+# finds the files, dependencies and exports nothing uses (https://knip.dev),
+# then `npm run build`, which type-checks too (`tsc -b && vite build`, say),
+# then `npm test`, and with `e2e: true`, `npm run test:e2e`, Playwright's tests
+# of what was built. The packages are the lockfile's (`npm ci`), knip among
+# them, as a dev dependency.
+#
+# knip also reports an export used only in its own file, unless package.json
+# has `"knip": { "ignoreExportsUsedInFile": true }`.
 #
 # Playwright brings its own Chromium, and has apt install the libraries and
 # fonts it needs, the ones its Docker image has: a self-hosted runner needs
@@ -122,6 +127,8 @@ jobs:
           node-version: ${{ inputs.node-version }}
       - if: steps.changes.outputs.checked != 'false'
         run: npm ci
+      - if: steps.changes.outputs.checked != 'false'
+        run: npm run knip
       - if: steps.changes.outputs.checked != 'false'
         run: npm run build
       - if: steps.changes.outputs.checked != 'false'

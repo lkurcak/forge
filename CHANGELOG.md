@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `node-ci.yml` runs the repo's `knip` script too, before the build, and fails
+  on a file, dependency or export nothing uses. A repo that calls it needs
+  [knip](https://knip.dev) as a dev dependency and `"knip": "knip"` among its
+  scripts.
 - `rust-release.yml` closes the formula bumps still open for the repo's older
   versions when it opens a new one. Landing first, an older one would leave the
   new one in conflict.
