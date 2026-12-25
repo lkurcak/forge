@@ -133,6 +133,10 @@ struct RawTag {
     /// Lints every package's `[lints]` must set, at least this strictly.
     #[serde(default)]
     lints: Lints,
+    /// Whether a package that isn't published may have no library that only
+    /// its own binary can use.
+    #[serde(default)]
+    forbid_lone_lib: bool,
     /// Commands some `RUN` instruction of the root Dockerfile must run.
     #[serde(default)]
     dockerfile_runs: Vec<String>,
@@ -266,6 +270,7 @@ struct Tag {
     settings: Map<String, Value>,
     needs_public: bool,
     lints: Lints,
+    forbid_lone_lib: bool,
     dockerfile_runs: Vec<String>,
 }
 
@@ -301,6 +306,8 @@ pub struct Needs {
     pub release_targets: Vec<String>,
     /// Lints every package's `[lints]` must set, at least this strictly.
     pub lints: Lints,
+    /// No unpublished package may have a library only its own binary can use.
+    pub forbid_lone_lib: bool,
     /// Commands some `RUN` instruction of the root Dockerfile must run.
     pub dockerfile_runs: Vec<String>,
 }
@@ -412,6 +419,7 @@ impl Manifest {
                     settings: tag.settings,
                     needs_public: tag.needs_public,
                     lints: tag.lints,
+                    forbid_lone_lib: tag.forbid_lone_lib,
                     dockerfile_runs: tag.dockerfile_runs,
                 };
                 Ok((name, tag))
@@ -538,6 +546,7 @@ impl Manifest {
             needs.secrets.extend(tag.secrets.clone());
             push_new(&mut needs.forbidden_secrets, &tag.forbidden_secrets);
             push_new(&mut needs.calls, &tag.calls);
+            needs.forbid_lone_lib |= tag.forbid_lone_lib;
             push_new(&mut needs.dockerfile_runs, &tag.dockerfile_runs);
             needs.settings.extend(tag.settings.clone());
             for (name, environment) in &tag.environments {

@@ -272,15 +272,27 @@ impl Outcome {
     }
 }
 
-/// What the default branch's files lack: lints in the Cargo manifests, and
-/// commands in the Dockerfile. Only reported, since the fix is a commit.
+/// What's wrong with the default branch's files: lints the Cargo manifests
+/// lack, a library only its own binary uses, and commands the Dockerfile
+/// lacks. Only reported, since the fix is a commit.
 fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
-    if !needs.lints.is_empty() {
+    if !needs.lints.is_empty() || needs.forbid_lone_lib {
         match Workspace::read(gh, repo) {
-            Ok(Some(workspace)) => outcome.manual.extend(workspace.lint_problems(&needs.lints)),
+            Ok(Some(workspace)) => {
+                outcome.manual.extend(workspace.lint_problems(&needs.lints));
+                if needs.forbid_lone_lib {
+                    let libs = workspace.lone_libs(gh, repo);
+                    let libs = outcome.value(libs).unwrap_or_default();
+                    outcome.manual.extend(libs.iter().map(|lib| {
+                        format!(
+                            "{lib}: only its own main.rs uses it, which hides dead code: declare its modules there"
+                        )
+                    }));
+                }
+            }
             Ok(None) => outcome
                 .skipped
-                .push("lints (no Cargo.toml at the root)".into()),
+                .push("crates (no Cargo.toml at the root)".into()),
             Err(err) => outcome.fail(&err),
         }
     }

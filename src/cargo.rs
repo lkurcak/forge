@@ -1,6 +1,7 @@
 //! A Rust repository's Cargo manifests, read through the API.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use toml::{Table, Value};
@@ -116,6 +117,109 @@ impl Workspace {
         }
         problems
     }
+
+    /// The `src/lib.rs` of each package that isn't published where nothing
+    /// but the package's own `src/main.rs` can use it. rustc takes a
+    /// library's `pub` items to be for other crates and never calls them
+    /// dead, so code there that nothing runs goes unnoticed.
+    ///
+    /// Tests, examples, benches, further binaries and the workspace's other
+    /// packages are users, and a target the manifest sets up itself is one
+    /// as far as forge can tell.
+    pub fn lone_libs(&self, gh: &Gh, repo: &str) -> Result<Vec<String>> {
+        const TARGETS: [&str; 5] = ["lib", "bin", "test", "example", "bench"];
+        const USERS: [&str; 4] = ["src/bin", "tests", "examples", "benches"];
+        let dir = |path: &str| path.trim_end_matches("Cargo.toml").to_owned();
+        let mut depended_on: Vec<PathBuf> = Vec::new();
+        for (path, manifest) in self
+            .packages
+            .iter()
+            .map(|(path, manifest)| (path.as_str(), manifest))
+            .chain([("Cargo.toml", &self.root)])
+        {
+            let paths = dependency_paths(manifest).into_iter();
+            depended_on.extend(paths.map(|p| normalize(&Path::new(&dir(path)).join(p))));
+        }
+
+        let mut found = Vec::new();
+        for (path, manifest) in &self.packages {
+            let dir = dir(path);
+            let publish = manifest.get("package").and_then(|p| p.get("publish"));
+            let published = publish != Some(&Value::Boolean(false));
+            if published
+                || TARGETS.iter().any(|t| manifest.contains_key(*t))
+                || depended_on.iter().any(|d| d == Path::new(&dir))
+            {
+                continue;
+            }
+            let src = gh.dir(repo, &format!("{dir}src"))?.unwrap_or_default();
+            if !["lib.rs", "main.rs"]
+                .iter()
+                .all(|f| src.iter().any(|s| s == f))
+            {
+                continue;
+            }
+            let mut used = false;
+            for user in USERS {
+                used |= gh.dir(repo, &format!("{dir}{user}"))?.is_some();
+            }
+            if !used {
+                found.push(format!("{dir}src/lib.rs"));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The `path` of every dependency a manifest declares: for any target, in
+/// `[workspace.dependencies]`, or patching another source.
+pub fn dependency_paths(manifest: &Table) -> Vec<&str> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    fn table(value: Option<&toml::Value>) -> Option<&Table> {
+        value.and_then(toml::Value::as_table)
+    }
+    let mut tables: Vec<&Table> = KINDS
+        .iter()
+        .filter_map(|k| table(manifest.get(*k)))
+        .collect();
+    for target in table(manifest.get("target"))
+        .into_iter()
+        .flat_map(Table::values)
+    {
+        tables.extend(KINDS.iter().filter_map(|k| table(target.get(*k))));
+    }
+    tables.extend(table(
+        manifest
+            .get("workspace")
+            .and_then(|w| w.get("dependencies")),
+    ));
+    for patches in table(manifest.get("patch"))
+        .into_iter()
+        .flat_map(Table::values)
+    {
+        tables.extend(patches.as_table());
+    }
+    tables
+        .iter()
+        .flat_map(|t| t.values())
+        .filter_map(|dep| dep.get("path")?.as_str())
+        .collect()
+}
+
+/// `path` with `.` and `..` resolved without asking the file system, since
+/// it may not exist yet.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::CurDir => {}
+            component => normal.push(component),
+        }
+    }
+    normal
 }
 
 /// Orders lint levels, so a lint denied where a warning is asked for passes.
@@ -131,6 +235,7 @@ fn strictness(level: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::fake::Fake;
 
     fn workspace(manifests: &[(&str, &str)]) -> Workspace {
         let mut tables = manifests
@@ -200,5 +305,94 @@ mod tests {
             .lint_problems(&expected()),
             ["Cargo.toml [workspace.lints]: clippy.mod_module_files should be warn, is unset"]
         );
+    }
+    #[test]
+    fn finds_dependency_paths() {
+        let manifest: Table = r#"
+[dependencies]
+a = { path = "../a" }
+serde = "1"
+[dev-dependencies]
+b = { path = "b", version = "1" }
+[target.'cfg(unix)'.build-dependencies]
+c = { path = "../../c" }
+[workspace.dependencies]
+d = { path = "crates/d" }
+[patch.crates-io]
+e = { path = "../e" }
+"#
+        .parse()
+        .unwrap();
+        let mut paths = dependency_paths(&manifest);
+        paths.sort_unstable();
+        assert_eq!(paths, ["../../c", "../a", "../e", "b", "crates/d"]);
+    }
+
+    #[test]
+    fn a_library_only_its_own_binary_can_use_is_found() {
+        let both: &[(&str, &str)] = &[("src/lib.rs", ""), ("src/main.rs", "")];
+        let found = |manifest: &str, files: &[(&str, &str)]| {
+            let fake = Fake::new(&[]);
+            fake.files("me/app", &[&[("Cargo.toml", manifest)], files].concat());
+            let gh = fake.gh();
+            let workspace = Workspace::read(&gh, "me/app").unwrap().unwrap();
+            workspace.lone_libs(&gh, "me/app").unwrap()
+        };
+        let none = Vec::<String>::new();
+        let private = "[package]\nname = 'a'\npublish = false\n";
+        assert_eq!(found(private, both), ["src/lib.rs"]);
+        // Published, for others to use.
+        assert_eq!(found("[package]\nname = 'a'\n", both), none);
+        // A library or a binary alone.
+        assert_eq!(found(private, &both[..1]), none);
+        assert_eq!(found(private, &both[1..]), none);
+        // Something else of the package's that uses it, found by cargo or
+        // named in the manifest.
+        for user in [
+            "tests/a.rs",
+            "examples/a/main.rs",
+            "benches/a.rs",
+            "src/bin/b.rs",
+        ] {
+            assert_eq!(
+                found(private, &[both, &[(user, "")]].concat()),
+                none,
+                "{user}"
+            );
+        }
+        for target in ["[lib]\ncrate-type = ['cdylib']", "[[bin]]\nname = 'b'"] {
+            assert_eq!(found(&format!("{private}{target}"), both), none, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_library_the_workspace_uses_is_not_found() {
+        let found = |root: &str, b: &str| {
+            let fake = Fake::new(&[]);
+            let a = "[package]\nname = 'a'\npublish = false";
+            let root = format!("[workspace]\nmembers = ['crates/*']\n{root}");
+            fake.files(
+                "me/app",
+                &[
+                    ("Cargo.toml", root.as_str()),
+                    ("crates/a/Cargo.toml", a),
+                    ("crates/a/src/lib.rs", ""),
+                    ("crates/a/src/main.rs", ""),
+                    (
+                        "crates/b/Cargo.toml",
+                        &format!("[package]\nname = 'b'\n{b}"),
+                    ),
+                    ("crates/b/src/lib.rs", ""),
+                ],
+            );
+            let gh = fake.gh();
+            let workspace = Workspace::read(&gh, "me/app").unwrap().unwrap();
+            workspace.lone_libs(&gh, "me/app").unwrap()
+        };
+        assert_eq!(found("", ""), ["crates/a/src/lib.rs"]);
+        let none = Vec::<String>::new();
+        assert_eq!(found("", "[dependencies]\na = { path = '../a' }"), none);
+        let shared = "[workspace.dependencies]\na = { path = 'crates/a' }";
+        assert_eq!(found(shared, "[dependencies]\na.workspace = true"), none);
     }
 }
