@@ -24,6 +24,15 @@ name: Rust CI
 # libraries once per process, for every test in it. Every other repo's tests
 # take seconds either way.
 #
+# clippy's job fails on cargo's own lints too, which `-D warnings` doesn't
+# reach, as they're neither rustc's nor clippy's: `build.warnings` denies
+# them. The one that matters most is `unused_dependencies`: a crate in
+# [dependencies] or [build-dependencies] that nothing uses, which every build
+# compiles all the same. cargo can't tell for [dev-dependencies]. One that's
+# there for a feature it turns on in another crate says so in the code, `use
+# NAME as _;`, and one that only holds a version back goes in
+# [target."cfg(false)".dependencies].
+#
 # cargo runs a package's test binaries one after another, so a repo with a few
 # long ones waits for their sum. `slow-tests` names integration tests that
 # each get a Linux job of their own, `test (NAME)`, beside the Linux test job,
@@ -587,7 +596,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --config 'build.warnings="deny"' --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     needs: changes
@@ -1289,7 +1298,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name != 'pull_request' }}
       - if: inputs.light && steps.changes.outputs.checked != 'false'
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --config 'build.warnings="deny"' --workspace --all-targets --all-features --locked -- -D warnings
       - if: inputs.light && inputs.tests && steps.changes.outputs.checked != 'false'
         run: cargo test --workspace --all-features --locked
       - if: inputs.light && inputs.no-std && steps.changes.outputs.checked != 'false'
