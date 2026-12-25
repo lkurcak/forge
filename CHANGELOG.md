@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-25
+
+### Added
+
+- `[max_bytes]` in the manifest: `forge check` reports a file longer than
+  that in any repo, like a `CLAUDE.md` that has grown past what a session
+  should read before it starts.
+
 ### Changed
 
 - `rust-ci.yml` with `macos: releases` no longer tests macOS on pushes, only
@@ -476,7 +484,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/lkurcak/forge/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/lkurcak/forge/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/lkurcak/forge/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/lkurcak/forge/compare/v0.15.0...v0.16.0

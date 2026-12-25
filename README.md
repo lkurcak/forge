@@ -153,6 +153,10 @@ rulesets = ["protect-default-branch"]
   `.github/workflows` that aren't calls of a shared workflow. Any other file
   there is reported, so a repo can't grow a workflow of its own without the
   manifest saying so; a comment next to the list is the place to say why.
+- `[max_bytes]` maps a file's path to the bytes it may hold, in every repo
+  that has it: `"CLAUDE.md" = 40_000`, for notes every agent's session reads
+  whole before it starts, and which grow by themselves. One that's longer is
+  only reported.
 
 ### Tags
 
