@@ -181,11 +181,17 @@ without a table is just a label. A tag can carry:
   private one carrying it is reported, so a visibility change shows up;
 - `[tags.NAME.lints]`, lints every Cargo package must set (or inherit from
   `[workspace.lints]`), at least this strictly, in Cargo's `[lints]` shape;
+- `forbid_lone_lib = true`: no package with `publish = false` has a
+  `src/lib.rs` that only its own `src/main.rs` can use. rustc never calls a
+  library's `pub` items dead, as another crate may use them, so code there
+  that nothing runs passes CI; with the modules declared in `main.rs`, it
+  fails. A package with tests, examples, benches or more binaries, that the
+  workspace's others depend on, or with a `[lib]` table, isn't reported;
 - `dockerfile_runs = [...]`, commands some `RUN` of the root Dockerfile must
   run.
 
-Lints, Dockerfiles and workflow calls are only reported, since fixing them
-means committing to the repo.
+Lints, libraries, Dockerfiles and workflow calls are only reported, since
+fixing them means committing to the repo.
 
 ### Shared workflows
 

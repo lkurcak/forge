@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-25
+
+### Added
+
+- `forbid_lone_lib = true` in a tag: `forge check` reports a `src/lib.rs`
+  that only its own `src/main.rs` can use, in a package that isn't
+  published. rustc never calls a library's `pub` items dead, so CI can't see
+  code there that nothing runs any more.
+
 ## [0.19.0] - 2026-12-25
 
 ### Added
@@ -484,7 +493,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/lkurcak/forge/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/lkurcak/forge/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/lkurcak/forge/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/lkurcak/forge/compare/v0.16.0...v0.17.0

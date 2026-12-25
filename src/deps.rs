@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use toml::Table;
 
+use crate::cargo::{dependency_paths, normalize};
 use crate::gh::{Gh, NewPr, Status};
 use crate::http::says;
 use crate::manifest::{Manifest, Repo};
@@ -552,57 +553,6 @@ fn members(manifest: &Table, here: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// The `path` of every dependency a manifest declares: for any target, in
-/// `[workspace.dependencies]`, or patching another source.
-fn dependency_paths(manifest: &Table) -> Vec<&str> {
-    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-    fn table(value: Option<&toml::Value>) -> Option<&Table> {
-        value.and_then(toml::Value::as_table)
-    }
-    let mut tables: Vec<&Table> = KINDS
-        .iter()
-        .filter_map(|k| table(manifest.get(*k)))
-        .collect();
-    for target in table(manifest.get("target"))
-        .into_iter()
-        .flat_map(Table::values)
-    {
-        tables.extend(KINDS.iter().filter_map(|k| table(target.get(*k))));
-    }
-    tables.extend(table(
-        manifest
-            .get("workspace")
-            .and_then(|w| w.get("dependencies")),
-    ));
-    for patches in table(manifest.get("patch"))
-        .into_iter()
-        .flat_map(Table::values)
-    {
-        tables.extend(patches.as_table());
-    }
-    tables
-        .iter()
-        .flat_map(|t| t.values())
-        .filter_map(|dep| dep.get("path")?.as_str())
-        .collect()
-}
-
-/// `path` with `.` and `..` resolved without asking the file system, since
-/// it may not exist yet.
-fn normalize(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                normal.pop();
-            }
-            Component::CurDir => {}
-            component => normal.push(component),
-        }
-    }
-    normal
-}
-
 /// The packages the workspace's members depend on by name.
 fn direct_dependencies(dir: &Path) -> Result<BTreeSet<String>> {
     let out = cargo(dir, &["metadata", "--no-deps", "--format-version", "1"])
@@ -783,28 +733,6 @@ toml v1.2.3+spec-1.1.0 (*)
                 ("toml", "1.2.3+spec-1.1.0"),
             ]
         );
-    }
-
-    #[test]
-    fn finds_dependency_paths() {
-        let manifest: Table = r#"
-[dependencies]
-a = { path = "../a" }
-serde = "1"
-[dev-dependencies]
-b = { path = "b", version = "1" }
-[target.'cfg(unix)'.build-dependencies]
-c = { path = "../../c" }
-[workspace.dependencies]
-d = { path = "crates/d" }
-[patch.crates-io]
-e = { path = "../e" }
-"#
-        .parse()
-        .unwrap();
-        let mut paths = dependency_paths(&manifest);
-        paths.sort_unstable();
-        assert_eq!(paths, ["../../c", "../a", "../e", "b", "crates/d"]);
     }
 
     #[test]
