@@ -284,12 +284,13 @@ moves along with compatible changes:
   [T](https://github.com/lkurcak/t-lang), and skips the same changes as
   `rust-ci.yml`.
 - [`node-ci.yml`](.github/workflows/node-ci.yml): checks apps built with
-  npm, by the scripts in their package.json: `npm run build`, `npm test`
-  and, with `e2e: true`, `npm run test:e2e`, Playwright's tests in its
-  Chromium. It skips the same changes as `rust-ci.yml`. The scripts say what
-  is checked, so `build` should type-check too. Chromium's libraries come
-  from apt: a self-hosted runner needs Ubuntu or Debian, and `sudo` without
-  a password.
+  npm, by the scripts in their package.json: `npm run knip`, for what
+  nothing uses ([knip](https://knip.dev), a dev dependency), `npm run build`,
+  `npm test` and, with `e2e: true`, `npm run test:e2e`, Playwright's tests in
+  its Chromium. It skips the same changes as `rust-ci.yml`. The scripts say
+  what is checked, so `build` should type-check too. Chromium's libraries
+  come from apt: a self-hosted runner needs Ubuntu or Debian, and `sudo`
+  without a password.
 
 [`callers/`](callers) has an example call of each, and each workflow's
 inputs say what they do.
