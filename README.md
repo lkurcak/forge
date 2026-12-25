@@ -260,7 +260,10 @@ moves along with compatible changes:
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and
   the package in winget-pkgs. forge then checks the latest release reached
-  each of them.
+  each of them. The release's notes, which winget shows too, are the
+  version's entry in `CHANGELOG.md`, under a heading that starts with
+  `## [1.2.3]` or `## 1.2.3`; without one, they're GitHub's list of the pull
+  requests since the last release.
 - [`pr-title.yml`](.github/workflows/pr-title.yml): PR titles follow
   [Conventional Commits](https://www.conventionalcommits.org/). Private
   repos skip it, since their minutes are billed. A skipped check counts as
