@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A workflow file that gives a key twice is an error, as it is to GitHub.
   forge took the last one.
+- `rust-ci.yml`'s clippy job fails on cargo's own lints, and `forge deps`
+  checks them too. cargo 1.100 warns of a dependency nothing uses
+  (`unused_dependencies`), which `-D warnings` didn't reach. One that's there
+  for a feature it turns on in another crate says so with `use NAME as _;`.
 
 ## [0.18.0] - 2026-12-25
 

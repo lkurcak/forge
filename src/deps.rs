@@ -36,6 +36,8 @@ const TITLE: &str = "chore(deps): update dependencies";
 const CHECKS: [&[&str]; 2] = [
     &[
         "clippy",
+        "--config",
+        "build.warnings=\"deny\"",
         "--workspace",
         "--all-targets",
         "--all-features",
@@ -834,6 +836,25 @@ e = { path = "../e" }
             found,
             [(repo.join("crates/client/Cargo.toml"), dir.join("libs/cmd"))]
         );
+    }
+
+    /// Light `rust-ci.yml` skips `forge deps`' pull requests for having passed
+    /// here, so here they pass what it runs.
+    #[test]
+    fn checks_what_rust_ci_does() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
+        let yaml = crate::yaml::parse(&fs::read_to_string(path).unwrap()).unwrap();
+        for check in CHECKS {
+            let words = check.join(" ");
+            for job in [check[0], "ok"] {
+                let steps = yaml["jobs"][job]["steps"].as_array().unwrap();
+                let runs = steps.iter().any(|step| {
+                    let run = step["run"].as_str().unwrap_or_default();
+                    run.replace('\'', "") == format!("cargo {words}")
+                });
+                assert!(runs, "rust-ci.yml's {job} doesn't run cargo {words}");
+            }
+        }
     }
 
     #[test]
