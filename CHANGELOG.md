@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and, with `e2e: true`, `test:e2e`, Playwright's tests, for which it
   installs Chromium. `node-version` says which Node.
 
+### Changed
+
+- The notes of a release `rust-release.yml` makes are the version's entry in
+  the repo's `CHANGELOG.md`, and a link to all that changed since the last
+  release. A version without an entry keeps GitHub's list of the pull
+  requests.
+
 ## [0.17.0] - 2026-12-24
 
 ### Added

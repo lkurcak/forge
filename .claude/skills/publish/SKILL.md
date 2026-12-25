@@ -56,9 +56,10 @@ a release.
    shows only release-side problems.
 5. **Release.** The default branch takes pull requests only, so a release starts as one: bump
    the version in `Cargo.toml` (and `Cargo.lock`), and add a CHANGELOG entry only for
-   user-visible changes (new binaries or platforms count; CI changes don't). Title it
-   `chore: release X.Y.Z`, and land it with `forge land`, run in the background. Then, by
-   the triggers in the repo's `release.yml`:
+   user-visible changes (new binaries or platforms count; CI changes don't): it's the
+   release's notes, on GitHub and in winget, or without one the list of pull requests is.
+   Title it `chore: release X.Y.Z`, and land it with `forge land`, run in the background.
+   Then, by the triggers in the repo's `release.yml`:
    - Pushes to the default branch too (forge's, tend's): landing it was the release. The
      shared workflow tags the merge commit and starts a run on the tag.
    - Tags alone (gud's): tag the merge commit, `git tag vX.Y.Z COMMIT`, and
