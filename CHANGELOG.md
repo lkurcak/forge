@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `rust-release.yml` closes the formula bumps still open for the repo's older
+  versions when it opens a new one. Landing first, an older one would leave the
+  new one in conflict.
+
 ## [0.20.0] - 2026-12-25
 
 ### Added
