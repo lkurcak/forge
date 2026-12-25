@@ -9,9 +9,9 @@ use std::cmp::Ordering;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::gh::{Gh, NewPr};
+use crate::yaml;
 
 /// What stands for the release's tag in a pin's `asset`.
 const TAG: &str = "{tag}";
@@ -121,7 +121,7 @@ pub fn behind(
 /// The value of input `name` of the shared-workflow call in workflow
 /// `text`, if it has one.
 pub fn input(text: &str, name: &str) -> Result<Option<String>> {
-    let yaml: Value = serde_yaml_ng::from_str(text)?;
+    let yaml = yaml::parse(text)?;
     let mut values = yaml["jobs"]
         .as_object()
         .into_iter()
@@ -252,6 +252,14 @@ jobs:
         );
         assert_eq!(input(T_YML, "t-sha256").unwrap().as_deref(), Some("abc123"));
         assert_eq!(input(T_YML, "run").unwrap(), None);
+    }
+
+    /// `callers/t-ci.yml` has zeros where a digest goes.
+    #[test]
+    fn reads_a_digest_of_digits_alone() {
+        let zeros = "0".repeat(64);
+        let text = T_YML.replace("abc123", &zeros);
+        assert_eq!(input(&text, "t-sha256").unwrap(), Some(zeros));
     }
 
     #[test]

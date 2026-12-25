@@ -20,6 +20,7 @@ mod stale;
 mod unmaintained;
 mod web;
 mod workflow;
+mod yaml;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

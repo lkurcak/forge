@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A workflow file that gives a key twice is an error, as it is to GitHub.
+  forge took the last one.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added
