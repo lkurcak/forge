@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `rust-ci.yml` with `macos: releases` no longer tests macOS on pushes, only
+  on the weekly run, manual runs and the pull requests that release. GitHub
+  had no macOS runner for 19 of 40 pushes to t-lang, forge and auburn, and
+  their runs failed for that alone. The next push's run cancels a push's
+  again, as without the input.
+- In every repo that calls `rust-ci.yml`, a push no longer cancels the weekly
+  run or a manual one, nor they a push's: a run is canceled only by a newer
+  one of the same event.
 - A workflow file that gives a key twice is an error, as it is to GitHub.
   forge took the last one.
 - `rust-ci.yml`'s clippy job fails on cargo's own lints, and `forge deps`

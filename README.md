@@ -251,9 +251,9 @@ moves along with compatible changes:
   Linux job of their own, `test (unit)`, so that no test job builds the
   library twice; for a repo whose unit tests are the same on every
   platform. `macos: releases` keeps macOS's
-  runners, GitHub's scarcest, to the pull requests that change the version
-  `rust-release.yml` releases; every push to the default branch tests macOS
-  as before, and the next push doesn't cancel its run. `test-cache: true`
+  runners, GitHub's scarcest, to the weekly run, manual runs and the pull
+  requests that change the version `rust-release.yml` releases: other pull
+  requests and pushes test on Linux and Windows. `test-cache: true`
   gives each slow test's job a directory, `FORGE_TEST_CACHE`, kept from the
   default branch's last run of it, for what a test can take from there
   rather than make again.
