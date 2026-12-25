@@ -1,7 +1,8 @@
 # Cargo: version updates off (`forge deps` does those), conventional titles
 # for security fixes. GitHub Actions: version updates on, since every repo
 # calling the shared workflows runs the actions they pin; this repo is
-# public, so their PRs' CI is free. Move v1 after merging one.
+# public, so their PRs' CI is free. Only to releases at least a week old, by
+# when a hijacked one has mostly been found. Move v1 after merging one.
 version: 2
 updates:
   - package-ecosystem: "cargo"
@@ -17,6 +18,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci"
       include: "scope"
