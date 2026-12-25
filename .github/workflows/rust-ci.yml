@@ -61,10 +61,10 @@ name: Rust CI
 # each builds the tests. Windows, the MSRV job and light's one job run every
 # test in one job.
 #
-# macOS's runners are GitHub's scarcest: a job can wait an hour for one, or be
-# canceled for getting none, and its run then fails with nothing wrong. A repo
-# whose pull requests and pushes shouldn't wait for them can test macOS once a
-# week, and on what it releases:
+# macOS's runners are GitHub's scarcest: a job that gets none in 15 minutes is
+# canceled, and its run then fails with nothing wrong. A repo whose pull
+# requests and pushes shouldn't wait for them can test macOS once a week, and
+# on what it releases:
 #
 #   with:
 #     macos: releases

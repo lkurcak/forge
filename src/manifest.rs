@@ -71,6 +71,8 @@ struct RawManifest {
     /// Workflow file to the inputs in it that pin another repo's release.
     #[serde(default)]
     pins: BTreeMap<String, Pin>,
+    #[serde(default)]
+    max_bytes: BTreeMap<String, usize>,
 }
 
 /// The repo variable the shared workflows read their Linux jobs' `runs-on`
@@ -204,6 +206,8 @@ pub struct Manifest {
     /// `[pins]`, by workflow file, with the release each should name once
     /// [`Self::fetch_pins`] has looked it up.
     pub pins: Vec<(String, Pin, Option<Latest>)>,
+    /// `[max_bytes]`: files no repo's may be longer than this.
+    pub max_bytes: BTreeMap<String, usize>,
 }
 
 /// A repository with the manifest defaults already merged in.
@@ -317,6 +321,22 @@ pub struct Ruleset {
     pub body: Value,
 }
 
+/// Fails on a tag that calls a workflow `[workflows]` doesn't have.
+fn check_calls(tags: &BTreeMap<String, Tag>, workflows: &BTreeMap<String, String>) -> Result<()> {
+    let names = workflows
+        .values()
+        .map(|uses| Ok(Reference::parse(uses)?.name().to_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    for (name, tag) in tags {
+        for call in &tag.calls {
+            if !names.contains(call) {
+                bail!("tag {name} calls {call}, which isn't in [workflows]");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
@@ -398,18 +418,7 @@ impl Manifest {
             })
             .collect::<Result<_>>()?;
 
-        let names = raw
-            .workflows
-            .values()
-            .map(|uses| Ok(Reference::parse(uses)?.name().to_owned()))
-            .collect::<Result<Vec<_>>>()?;
-        for (name, tag) in &tags {
-            for call in &tag.calls {
-                if !names.contains(call) {
-                    bail!("tag {name} calls {call}, which isn't in [workflows]");
-                }
-            }
-        }
+        check_calls(&tags, &raw.workflows)?;
 
         Ok(Self {
             owner: raw.owner,
@@ -424,6 +433,7 @@ impl Manifest {
             runner: raw.runner,
             tags,
             pins: raw.pins.into_iter().map(|(f, p)| (f, p, None)).collect(),
+            max_bytes: raw.max_bytes,
         })
     }
 

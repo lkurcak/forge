@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use anyhow::{Context, Result};
@@ -141,7 +142,9 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
         outcome.record(result);
     }
 
-    files_drift(gh, &format!("{owner}/{}", repo.name), &needs, &mut outcome);
+    let full_name = format!("{owner}/{}", repo.name);
+    files_drift(gh, &full_name, &needs, &mut outcome);
+    sizes_drift(gh, &full_name, &manifest.max_bytes, &mut outcome);
 
     if repo.release_tag_prefix.is_some() {
         match crate::release::check(gh, owner, repo, &needs) {
@@ -288,6 +291,21 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
             Ok(None) => outcome
                 .manual
                 .push("Dockerfile: missing at the root".into()),
+            Err(err) => outcome.fail(&err),
+        }
+    }
+}
+
+/// The default branch's files that have outgrown `[max_bytes]`. Only
+/// reported: what to cut is for whoever wrote it to say.
+fn sizes_drift(gh: &Gh, repo: &str, max_bytes: &BTreeMap<String, usize>, outcome: &mut Outcome) {
+    for (path, max) in max_bytes {
+        match gh.file(repo, path, None) {
+            Ok(Some(text)) if text.len() > *max => outcome.manual.push(format!(
+                "{path}: {} bytes, over the {max} of [max_bytes]",
+                text.len()
+            )),
+            Ok(_) => {}
             Err(err) => outcome.fail(&err),
         }
     }
@@ -836,8 +854,6 @@ fn secrets_drift(
 mod tests {
     use serde_json::json;
 
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::gh::Unread;
     use crate::http::fake::Fake;
@@ -880,6 +896,31 @@ mod tests {
         let reported = f(&fake.gh(), APPLY);
         assert_eq!(checked, reported);
         (reported, fake.written())
+    }
+
+    #[test]
+    fn a_file_past_its_size_is_reported() {
+        let fake = Fake::new(&[]);
+        fake.files("me/app", &[("CLAUDE.md", "12345"), ("docs/a.md", "1234")]);
+        let found = |sizes: &[(&str, usize)]| {
+            let sizes = sizes.iter().map(|(p, max)| ((*p).to_owned(), *max));
+            let mut outcome = Outcome::default();
+            sizes_drift(&fake.gh(), "me/app", &sizes.collect(), &mut outcome);
+            assert_eq!(outcome.errors, Vec::<String>::new());
+            outcome.manual
+        };
+        assert_eq!(
+            found(&[("CLAUDE.md", 4), ("docs/a.md", 3)]),
+            [
+                "CLAUDE.md: 5 bytes, over the 4 of [max_bytes]",
+                "docs/a.md: 4 bytes, over the 3 of [max_bytes]",
+            ]
+        );
+        // One as long as it may be, and one the repo doesn't have.
+        assert_eq!(
+            found(&[("CLAUDE.md", 5), ("NOTES.md", 0)]),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
