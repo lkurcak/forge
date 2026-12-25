@@ -314,6 +314,21 @@ allow are listed too, since taking them means editing it. `--dry-run` stops
 before the PR. A repo whose PR from an earlier run is still open is left
 alone.
 
+It also names the crates each Cargo.lock holds that nobody maintains any
+more, by [RustSec's advisories](https://rustsec.org/advisories/), and what
+brings each in. GitHub's advisory database leaves these out, so Dependabot
+never alerts on them:
+
+```
+✓ shop: up to date
+    chrono 0.4.46 is unmaintained, in Cargo.toml and through sqlx: https://rustsec.org/advisories/RUSTSEC-2026-0543
+```
+
+The advisory often says what to use instead. The lines don't change the
+exit code. A repo that's left alone gets them too, unless it's archived, but
+from its Cargo.lock by itself, which may hold an optional crate no feature
+turns on. In a repo forge updates, `cargo tree` rules those out.
+
 The PR's commit carries a `forge/deps` status saying what passed. Since the
 PR changes nothing but Cargo.lock, `rust-ci.yml` with `light: true` doesn't
 run its checks again on it (unless `no-std: true`, whose build forge
