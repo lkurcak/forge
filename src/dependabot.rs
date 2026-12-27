@@ -1,17 +1,21 @@
-//! Dependabot alerts, and PRs bots opened that nobody merged.
+//! Dependabot alerts, PRs bots opened that nobody merged, and how long its
+//! version updates wait.
 //!
-//! These only report: fixing them means merging, bumping a dependency, or
-//! dismissing an alert that doesn't apply.
+//! These only report: fixing them means merging, bumping a dependency,
+//! dismissing an alert that doesn't apply, or a commit.
 
 use std::collections::BTreeSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::days;
 use crate::gh::Gh;
 use crate::http::says;
 use crate::release::Findings;
+
+/// Where a repo says which dependencies Dependabot moves, and when.
+const CONFIG: [&str; 2] = [".github/dependabot.yml", ".github/dependabot.yaml"];
 
 /// How many days a bot's PR may stay open before it's worth a look.
 const BOT_PR_DAYS: i64 = 7;
@@ -109,6 +113,46 @@ pub fn check(gh: &Gh, base: &str, alerts: &Value) -> Result<Findings> {
     Ok(findings)
 }
 
+/// The version updates in `repo`'s dependabot.yml that take a version before
+/// it has been out for `days`. Dependabot waits 3 where the file says nothing,
+/// and never for a security fix.
+pub fn cooldowns(gh: &Gh, repo: &str, days: u32) -> Result<Vec<String>> {
+    const DAYS: [&str; 4] = [
+        "default-days",
+        "semver-major-days",
+        "semver-minor-days",
+        "semver-patch-days",
+    ];
+    let mut problems = Vec::new();
+    for path in CONFIG {
+        let Some(text) = gh.file(repo, path, None)? else {
+            continue;
+        };
+        let config = crate::yaml::parse(&text).with_context(|| format!("parsing {path}"))?;
+        for update in config["updates"].as_array().into_iter().flatten() {
+            // Only security fixes come from this one.
+            if update["open-pull-requests-limit"] == 0 {
+                continue;
+            }
+            let cooldown = &update["cooldown"];
+            let short = |key: &str| cooldown[key].as_u64().is_some_and(|d| d < days.into());
+            let what = update["package-ecosystem"].as_str().unwrap_or("unknown");
+            if cooldown["default-days"].is_null() {
+                problems.push(format!(
+                    "{path}: {what} updates need a cooldown, default-days: {days}"
+                ));
+            }
+            for key in DAYS.iter().filter(|k| short(k)) {
+                problems.push(format!(
+                    "{path}: {what} updates' cooldown should be {days} days or more, and its {key} is {}",
+                    cooldown[*key]
+                ));
+            }
+        }
+    }
+    Ok(problems)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -140,6 +184,45 @@ mod tests {
             "created_at": format!("{}T00:00:00Z", days::format(days::today() - age)),
             "body": body,
         })
+    }
+
+    #[test]
+    fn version_updates_wait() {
+        let found = |path: &str, text: &str| {
+            let fake = Fake::new(&[]);
+            fake.files("me/app", &[(path, text)]);
+            cooldowns(&fake.gh(), "me/app", 7).unwrap()
+        };
+        let path = ".github/dependabot.yml";
+        let none = Vec::<String>::new();
+        assert_eq!(found("README.md", ""), none);
+        assert_eq!(found(path, "version: 2\n"), none);
+        let config = "
+updates:
+  - package-ecosystem: cargo
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+  - package-ecosystem: npm
+    cooldown:
+      default-days: 14
+      semver-patch-days: 1
+  - package-ecosystem: pip
+    cooldown:
+      default-days: 3
+";
+        assert_eq!(
+            found(path, config),
+            [
+                ".github/dependabot.yml: docker updates need a cooldown, default-days: 7",
+                ".github/dependabot.yml: npm updates' cooldown should be 7 days or more, and its semver-patch-days is 1",
+                ".github/dependabot.yml: pip updates' cooldown should be 7 days or more, and its default-days is 3",
+            ]
+        );
+        let config = "updates: [{ package-ecosystem: docker, cooldown: { default-days: 7 } }]";
+        assert_eq!(found(".github/dependabot.yaml", config), none);
     }
 
     #[test]

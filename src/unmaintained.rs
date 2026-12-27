@@ -8,8 +8,10 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use semver::{Version, VersionReq};
+use semver::VersionReq;
 use serde::Deserialize;
+
+use crate::lock::{Package, packages};
 
 /// The repo of `RustSec`'s advisories, and its default branch.
 pub const DATABASE: (&str, &str) = ("rustsec/advisory-db", "main");
@@ -110,7 +112,7 @@ impl Advisories {
 
     /// The unmaintained crates in `lock`, a Cargo.lock's text, in its order.
     pub fn find(&self, lock: &str) -> Result<Vec<Unmaintained>> {
-        let Lock { packages } = toml::from_str(lock).context("parsing Cargo.lock")?;
+        let packages = packages(lock)?;
         let dependents = dependents(&packages);
         Ok(packages
             .iter()
@@ -128,24 +130,6 @@ impl Advisories {
             })
             .collect())
     }
-}
-
-#[derive(Deserialize)]
-struct Lock {
-    #[serde(default, rename = "package")]
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    version: Version,
-    /// None for the repo's own packages, and those it takes by path.
-    source: Option<String>,
-    /// Each a name, with the version, and then the source, where the lock
-    /// has more than one it could be.
-    #[serde(default)]
-    dependencies: Vec<String>,
 }
 
 /// For each package, the indices of those that depend on it.

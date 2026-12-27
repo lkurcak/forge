@@ -10,6 +10,7 @@ mod http;
 mod init;
 mod land;
 mod leaks;
+mod lock;
 mod manifest;
 mod pins;
 mod progress;

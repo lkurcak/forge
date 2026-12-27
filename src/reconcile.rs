@@ -146,6 +146,13 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
     files_drift(gh, &full_name, &needs, &mut outcome);
     sizes_drift(gh, &full_name, &manifest.max_bytes, &mut outcome);
 
+    if let Some(days) = manifest.deps.wait_days {
+        match crate::dependabot::cooldowns(gh, &full_name, days) {
+            Ok(problems) => outcome.manual.extend(problems),
+            Err(err) => outcome.fail(&err),
+        }
+    }
+
     if repo.release_tag_prefix.is_some() {
         match crate::release::check(gh, owner, repo, &needs) {
             Ok(findings) => {
