@@ -29,25 +29,34 @@ pub fn packages(lock: &str) -> Result<Vec<Package>> {
 }
 
 /// What to name to `cargo update` so that it leaves alone what a plain one,
-/// which made `after` of `before`, moved back to an older version or dropped:
-/// every other package that has a source, as `name@version`. `None` if it did
-/// neither.
+/// which made `after` of `before`, moved back to an older version: other
+/// packages that have a source, as `name@version`. `None` if it moved none.
 ///
-/// A dropped one is left alone too, as it may have gone with a newer version
-/// that needed it. If nothing needs it any more, cargo drops it all the same.
+/// A package that's gone from `after` isn't named either, as it may have gone
+/// with a newer version that needs it. If nothing does, cargo drops it all
+/// the same.
 pub fn all_but_moved_back(before: &str, after: &str) -> Result<Option<Vec<String>>> {
     let before = packages(before)?;
     let after = packages(after)?;
+    // Whether `is` is what a lockfile with `was` moves to, going forward.
+    let follows = |is: &Package, was: &Package| {
+        is.name == was.name && compatible(&is.version, &was.version) && is.version >= was.version
+    };
     let sourced = before.iter().filter(|p| p.source.is_some());
-    let (kept, moved_back): (Vec<&Package>, Vec<&Package>) = sourced.partition(|was| {
+    let (forward, gone): (Vec<&Package>, Vec<&Package>) =
+        sourced.partition(|was| after.iter().any(|is| follows(is, was)));
+    // A requirement may span versions that aren't compatible, so what's gone
+    // may also have moved to one of those, newer or older.
+    let moved_back = gone.iter().any(|was| {
         after.iter().any(|is| {
             is.name == was.name
-                && compatible(&is.version, &was.version)
-                && is.version >= was.version
+                && is.version < was.version
+                && !before.iter().any(|other| follows(is, other))
         })
     });
-    Ok((!moved_back.is_empty()).then(|| {
-        kept.iter()
+    Ok(moved_back.then(|| {
+        forward
+            .iter()
             .map(|p| format!("{}@{}", p.name, p.version))
             .collect()
     }))
@@ -123,14 +132,33 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_dropped_is_not_named() {
-        // tokio 1.55.0 needs link, and the older one doesn't.
+    fn a_crate_gone_with_one_that_moved_back_is_not_named() {
+        // tokio 1.55.0 needs link 0.101, and the older one needs 0.100.
         assert_eq!(
             named(
-                &["a 1.0.0", "link 0.101.0", "tokio 1.55.0"],
+                &["a 1.0.0", "link 0.101.0", "new 0.1.0", "tokio 1.55.0"],
                 &["a 1.0.0", "link 0.100.0", "tokio 1.54.2"],
             ),
             Some(vec!["a@1.0.0".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_crate_gone_by_itself_did_not_move_back() {
+        // a's requirement on sys takes 0.59 to 0.101. b needed hash 0.15, and
+        // no longer does, where c needs 0.14 still.
+        assert_eq!(
+            named(
+                &[
+                    "a 1.0.0",
+                    "b 1.0.0",
+                    "hash 0.14.5",
+                    "hash 0.15.2",
+                    "sys 0.59.0"
+                ],
+                &["a 1.0.0", "b 1.0.1", "hash 0.14.6", "sys 0.101.0"],
+            ),
+            None
         );
     }
 }
