@@ -25,6 +25,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::gh::Gh;
+use crate::http::Limit;
 
 /// `[leaks]`: findings `forge leaks` no longer reports.
 #[derive(Default, Deserialize)]
@@ -89,7 +90,7 @@ pub fn run(
     cache: &Path,
 ) -> Result<ExitCode> {
     check_gitleaks()?;
-    let all = gh.source_repo_summaries(owner)?;
+    let all = gh.source_repos(owner)?;
     let repos: Vec<String> = if names.is_empty() {
         all.into_iter()
             .filter(|r| public || !r.public)
@@ -120,9 +121,8 @@ pub fn run(
         None => println!("{text}"),
     };
 
-    let (mut found, mut failed) = (0, 0);
+    let (mut scanned, mut found, mut failed) = (0, 0, 0);
     crate::in_parallel(
-        crate::WORKERS,
         &repos,
         |_, name| {
             let dir = root.join(format!("{name}.git"));
@@ -135,6 +135,12 @@ pub fn run(
         },
         |i, result| {
             let name = &repos[i];
+            // Not fetched, as GitHub takes no more requests: the run ends
+            // with that, once for them all.
+            if result.as_ref().is_err_and(|err| Limit::of(err).is_some()) {
+                return;
+            }
+            scanned += 1;
             match result {
                 Ok(findings) => {
                     let shown = unignored(name, &findings, ignore);
@@ -154,8 +160,8 @@ pub fn run(
         bar.finish_and_clear();
     }
 
-    let n = repos.len();
-    let mut summary = format!("scanned {n} {}", if n == 1 { "repo" } else { "repos" });
+    let noun = if scanned == 1 { "repo" } else { "repos" };
+    let mut summary = format!("scanned {scanned} {noun}");
     match found {
         0 => summary.push_str(": no secrets found"),
         _ => write!(summary, ": {found} with findings")?,

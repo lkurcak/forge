@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cache::Cache;
-use crate::http::{Http, Network, Refusal, Request, Response, not_found, says};
+use crate::days;
+use crate::http::{Http, Limit, Network, Refusal, Request, Response, failure, not_found, says};
 
 /// The default branch's last commit.
 const HEAD: &str = "HEAD";
@@ -63,10 +64,19 @@ const RAW: &str = "application/vnd.github.raw";
 /// the same in every one it's for, so what one repo's answer says of the
 /// others isn't asked of them: see [`Reads`]. What was refused is kept, for a
 /// run to say once ([`Gh::unread`]), and the error says so ([`BeyondToken`]).
+///
+/// GitHub is asked for one thing at a time, git's and gh's requests included
+/// (which takes three minutes for a check of 46 repos, not 14 seconds), and
+/// for nothing more once it has refused one for a [`Limit`]: what's asked
+/// for after that gets the same error. A command looks at [`Gh::limit`] to
+/// stop there.
 pub struct Gh {
     token: String,
     http: Box<dyn Http>,
     cache: Option<Cache>,
+    /// The limit GitHub refused a request for, if it has. Locked while it
+    /// answers one, so that the next waits for it.
+    limit: Mutex<Option<Limit>>,
     /// Whether each of a user's repos read so far is private, by
     /// `owner/name`. Not an organization's: there what a member's token may
     /// do differs with their role, repo by repo.
@@ -219,6 +229,7 @@ impl Gh {
             http: Box::new(Network::new(token.clone())),
             token,
             cache: cache.map(|dir| Cache::open(dir.join("api"))),
+            limit: Mutex::default(),
             private: Mutex::default(),
             kinds: Mutex::default(),
             trees: Mutex::default(),
@@ -231,6 +242,7 @@ impl Gh {
             token: String::new(),
             http,
             cache,
+            limit: Mutex::default(),
             private: Mutex::default(),
             kinds: Mutex::default(),
             trees: Mutex::default(),
@@ -276,14 +288,50 @@ impl Gh {
     }
 
     /// Sends `request`, with any answer but a yes, or a 304 to its `etag`, as
-    /// an error: a [`Refusal`].
+    /// an error: a [`Refusal`], or GitHub's [`Limit`].
     fn ask(&self, request: &Request) -> Result<Response> {
-        let response = self.http.send(request)?;
-        match response.status {
-            200..300 => Ok(response),
-            304 if request.etag.is_some() => Ok(response),
-            _ => Err(Refusal::new(request, &response).into()),
+        let elsewhere = request.path.contains("://");
+        let send = || {
+            let response = self.http.send(request)?;
+            match response.status {
+                200..300 => Ok(response),
+                304 if request.etag.is_some() => Ok(response),
+                _ => match Limit::of_answer(&response, days::now()) {
+                    Some(limit) if !elsewhere => Err(limit.into()),
+                    _ => Err(Refusal::new(request, &response).into()),
+                },
+            }
+        };
+        if elsewhere {
+            send()
+        } else {
+            self.in_turn(send)
         }
+    }
+
+    /// Runs `ask`, which asks GitHub for something, once it has answered the
+    /// one before. Not at all if it has refused one for a limit.
+    fn in_turn<T>(&self, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut limit = lock(&self.limit);
+        if let Some(limit) = &*limit {
+            return Err(limit.clone().into());
+        }
+        let answer = ask();
+        if let Err(err) = &answer {
+            *limit = Limit::of(err).cloned();
+        }
+        answer
+    }
+
+    /// The limit GitHub refused a request for, if it has: nothing was asked
+    /// of it since.
+    pub fn limit(&self) -> Option<Limit> {
+        lock(&self.limit).clone()
+    }
+
+    /// Asks GitHub again, for whoever has waited till the time it named.
+    pub fn resume(&self) {
+        *lock(&self.limit) = None;
     }
 
     /// GETs `path`, from the cache if GitHub says that still holds, or not at
@@ -632,45 +680,49 @@ impl Gh {
     /// Runs git in `dir`, signed in to GitHub over HTTPS with this token
     /// (through gh, so the token never lands in a file). Gives its stdout.
     pub fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
-        let out = Command::new("git")
-            .args(["-c", "credential.helper="])
-            .args(["-c", "credential.helper=!gh auth git-credential"])
-            .args(args)
-            .current_dir(dir)
-            .env("GH_TOKEN", &self.token)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .context("running git")?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        self.in_turn(|| {
+            let out = Command::new("git")
+                .args(["-c", "credential.helper="])
+                .args(["-c", "credential.helper=!gh auth git-credential"])
+                .args(args)
+                .current_dir(dir)
+                .env("GH_TOKEN", &self.token)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .context("running git")?;
+            if !out.status.success() {
+                return Err(failure(&out.stderr).context(format!("git {}", args.join(" "))));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+    }
+
+    /// Runs `gh`, with this token. Gives its stdout.
+    fn cli(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.in_turn(|| {
+            let out = Command::new("gh")
+                .args(args)
+                .env("GH_TOKEN", &self.token)
+                .output()
+                .context("running gh")?;
+            if !out.status.success() {
+                return Err(failure(&out.stderr));
+            }
+            Ok(out.stdout)
+        })
     }
 
     /// Turns on auto-merge (squash) for the PR at `url`: it merges once its
     /// required checks pass.
     pub fn auto_merge(&self, url: &str) -> Result<()> {
-        let out = Command::new("gh")
-            .args(["pr", "merge", url, "--auto", "--squash"])
-            .env("GH_TOKEN", &self.token)
-            .output()
-            .context("running gh")?;
-        if !out.status.success() {
-            bail!(
-                "turning on auto-merge for {url}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        self.cli(&["pr", "merge", url, "--auto", "--squash"])
+            .with_context(|| format!("turning on auto-merge for {url}"))?;
         Ok(())
     }
 
     /// Sets an Actions secret.
     pub fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()> {
-        self.http.set_secret(repo, name, value)
+        self.in_turn(|| self.http.set_secret(repo, name, value))
     }
 
     /// The account gh is signed in as.
@@ -690,25 +742,12 @@ impl Gh {
 
     /// Non-fork, non-archived repositories owned by `owner`, with whether
     /// each is public and its main language.
-    pub fn source_repo_summaries(&self, owner: &str) -> Result<Vec<RepoSummary>> {
-        let out = Command::new("gh")
-            .args(["repo", "list", owner, "--source", "--no-archived"])
-            .args([
-                "--limit",
-                "1000",
-                "--json",
-                "name,visibility,primaryLanguage",
-            ])
-            .env("GH_TOKEN", &self.token)
-            .output()
-            .context("running gh")?;
-        if !out.status.success() {
-            bail!(
-                "listing repos: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        let repos: Vec<Value> = serde_json::from_slice(&out.stdout)?;
+    pub fn source_repos(&self, owner: &str) -> Result<Vec<RepoSummary>> {
+        let fields = "name,visibility,primaryLanguage";
+        let list = ["repo", "list", owner, "--source", "--no-archived"];
+        let all = ["--limit", "1000", "--json", fields];
+        let listed = self.cli(&[&list[..], &all].concat());
+        let repos: Vec<Value> = serde_json::from_slice(&listed.context("listing repos")?)?;
         Ok(repos
             .iter()
             .filter_map(|repo| {
@@ -718,34 +757,6 @@ impl Gh {
                     language: repo["primaryLanguage"]["name"].as_str().map(str::to_owned),
                 })
             })
-            .collect())
-    }
-
-    /// Non-fork, non-archived repositories owned by `owner`.
-    pub fn source_repos(&self, owner: &str) -> Result<Vec<String>> {
-        let out = Command::new("gh")
-            .args([
-                "repo",
-                "list",
-                owner,
-                "--source",
-                "--no-archived",
-                "--limit",
-                "1000",
-            ])
-            .args(["--json", "name", "--jq", ".[].name"])
-            .env("GH_TOKEN", &self.token)
-            .output()
-            .context("running gh")?;
-        if !out.status.success() {
-            bail!(
-                "listing repos: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8(out.stdout)?
-            .lines()
-            .map(str::to_owned)
             .collect())
     }
 }
@@ -766,8 +777,10 @@ fn parse(method: &str, path: &str, body: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::http::Limits;
     use crate::http::fake::Fake;
 
     /// A cache of its own for a test, gone with it.
@@ -971,6 +984,84 @@ mod tests {
         assert_eq!(asked_of(&fake, VARIABLES), ["a", "b", "c"]);
         let variables = unread(VARIABLES, "actions_variables=read", &["a", "c"]);
         assert_eq!(gh.unread(), [variables]);
+    }
+
+    #[test]
+    fn nothing_is_asked_after_a_limit() {
+        let fake = Fake::new(&[
+            ("repos/me/b", json!({})),
+            ("https://crates.io/a", json!({})),
+        ]);
+        fake.limit("GET", "repos/me/a", Limits::default());
+        let gh = fake.gh();
+        assert_eq!(gh.limit(), None);
+        gh.get("repos/me/a").unwrap_err();
+        let limit = gh.limit().expect("GitHub refused it for a limit");
+        assert_eq!(limit.message, "You have exceeded a secondary rate limit");
+        assert_eq!(fake.asked(), ["GET repos/me/a"]);
+
+        // Everything else gets the same answer, with nothing sent.
+        let errors = [
+            gh.get("repos/me/b").unwrap_err(),
+            gh.file("me/b", "a", None).unwrap_err(),
+            gh.api("PUT", "repos/me/b/topics", None).unwrap_err(),
+            gh.set_secret("me/b", "TOKEN", b"abc").unwrap_err(),
+            gh.auto_merge("https://github.com/me/b/pull/1").unwrap_err(),
+            gh.git(Path::new("."), &["--version"]).unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(Limit::of(&err), Some(&limit), "{err:#}");
+        }
+        assert_eq!(fake.asked(), Vec::<String>::new());
+
+        // The limit is GitHub's alone.
+        gh.get("https://crates.io/a").unwrap();
+        assert_eq!(fake.asked(), ["GET https://crates.io/a"]);
+        gh.resume();
+        gh.get("repos/me/b").unwrap();
+        assert_eq!(fake.asked(), ["GET repos/me/b"]);
+    }
+
+    #[test]
+    fn a_limit_elsewhere_doesnt_stop_what_github_is_asked() {
+        let fake = Fake::new(&[("repos/me/a", json!({}))]);
+        fake.limit("GET", "https://crates.io/a", Limits::default());
+        let gh = fake.gh();
+        let err = gh.get("https://crates.io/a").unwrap_err();
+        assert_eq!(Refusal::of(&err).unwrap().status, 403);
+        assert_eq!(gh.limit(), None);
+        gh.get("repos/me/a").unwrap();
+    }
+
+    #[test]
+    fn github_is_asked_for_one_thing_at_a_time() {
+        /// A GitHub that takes its time, and says how many it's answering.
+        #[derive(Default)]
+        struct Slow(AtomicUsize);
+        impl Http for Arc<Slow> {
+            fn send(&self, _: &Request) -> Result<Response> {
+                assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                Ok(Response {
+                    status: 200,
+                    etag: None,
+                    permissions: None,
+                    limits: Limits::default(),
+                    body: b"{}".to_vec(),
+                })
+            }
+            fn set_secret(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let gh = Gh::with(Box::new(Arc::new(Slow::default())), None);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let gh = &gh;
+                scope.spawn(move || gh.get(&format!("repos/me/{n}")).unwrap());
+            }
+        });
     }
 
     #[test]

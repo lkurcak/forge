@@ -46,6 +46,17 @@ pub fn seconds(timestamp: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + m * 60 + s)
 }
 
+/// The time of day, like `10:32 UTC`, of `seconds` since 1970-01-01. Rounded
+/// up, as it's one to wait for.
+pub fn clock(seconds: i64) -> String {
+    let minutes = seconds.div_euclid(60) + i64::from(seconds.rem_euclid(60) > 0);
+    let (h, m) = (
+        minutes.div_euclid(60).rem_euclid(24),
+        minutes.rem_euclid(60),
+    );
+    format!("{h:02}:{m:02} UTC")
+}
+
 /// `YYYY-MM-DD`, the inverse of [`parse`].
 pub fn format(days: i64) -> String {
     let z = days + 719_468;
@@ -83,5 +94,7 @@ mod tests {
             Some(20_750 * 86_400 + 3 * 3600 + 54 * 60 + 25)
         );
         assert_eq!(seconds("2026-10-24"), None);
+        assert_eq!(clock(20_750 * 86_400 + 3 * 3600 + 54 * 60), "03:54 UTC");
+        assert_eq!(clock(20_750 * 86_400 - 1), "00:00 UTC");
     }
 }

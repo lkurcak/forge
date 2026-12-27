@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::days;
 use crate::gh::Gh;
-use crate::http::Refusal;
+use crate::http::{Limit, Refusal, UNSAID};
 
 /// Conclusions that count as passed.
 const PASSED: [&str; 3] = ["success", "skipped", "neutral"];
@@ -29,11 +29,8 @@ const SETTLE: i64 = 30;
 /// Failed calls in a row before giving up, so a blip doesn't end a long wait.
 const RETRIES: u32 = 3;
 
-/// Seconds to the next look: often at first, when checks appear and quick
-/// ones finish, then every half minute.
-const fn interval(elapsed: i64) -> i64 {
-    if elapsed < 120 { 10 } else { 30 }
-}
+/// Seconds from one look to the next.
+const INTERVAL: i64 = 30;
 
 pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
     let origin = git(&["remote", "get-url", "origin"])
@@ -58,29 +55,36 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
     let in_clone = origin.is_some_and(|o| o.eq_ignore_ascii_case(&repo));
     let owner = repo.split('/').next().unwrap_or(&repo);
     let gh = Gh::new(owner)?;
-    let number = match which {
-        Target::Number(number) => number,
-        Target::Branch(branch) => find_pr(&gh, &repo, owner, &branch)?,
-        Target::Url(..) => unreachable!("a URL names its repo"),
-    };
-    let name = format!("{repo}#{number}");
-
-    let pr = gh.get(&format!("repos/{repo}/pulls/{number}"))?;
-    let head = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
-    if in_clone {
-        unpushed(&gh, &head)?;
-    }
-
+    let start = days::now();
+    let deadline = start + timeout_minutes * 60;
     let live = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
     live.set_style(
         ProgressStyle::with_template("{spinner} {msg} {elapsed}").expect("valid template"),
     );
+    live.set_message(format!("{repo}: finding the pull request"));
     live.enable_steady_tick(Duration::from_millis(100));
-    let start = days::now();
-    let deadline = start + timeout_minutes * 60;
+    let pause = |seconds: i64| thread::sleep(Duration::from_secs(seconds.unsigned_abs()));
+    let refused = |seconds: i64, limit: &Limit| {
+        live.suspend(|| eprintln!("waiting {seconds} seconds: {limit}"));
+        pause(seconds);
+    };
+    let number = outwait(&gh, deadline, refused, || {
+        let number = match &which {
+            Target::Number(number) => *number,
+            Target::Branch(branch) => find_pr(&gh, &repo, owner, branch)?,
+            Target::Url(..) => unreachable!("a URL names its repo"),
+        };
+        if in_clone {
+            let pr = gh.get(&format!("repos/{repo}/pulls/{number}"))?;
+            unpushed(&gh, pr["head"]["ref"].as_str().unwrap_or_default())?;
+        }
+        Ok(number)
+    })?;
+    let name = format!("{repo}#{number}");
+
     let mut errors = 0;
     let outcome = loop {
-        match look(&gh, &repo, number, start) {
+        match outwait(&gh, deadline, refused, || look(&gh, &repo, number, start)) {
             Ok(Look::Waiting(waiting)) => {
                 errors = 0;
                 live.set_message(format!("{name}: waiting for {}", waiting.describe()));
@@ -91,18 +95,17 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
                         waiting.list(&gh, &repo)
                     ));
                 }
-                let pause = interval(now - start).min(deadline - now);
-                thread::sleep(Duration::from_secs(pause.unsigned_abs()));
+                pause(INTERVAL.min(deadline - now));
             }
             Ok(Look::Merged(merged)) => break Ok(merged),
             Ok(Look::Failed(why)) => break Err(why),
             Err(err) => {
                 errors += 1;
-                if errors > RETRIES {
+                if errors > RETRIES || Limit::of(&err).is_some() {
                     live.finish_and_clear();
                     return Err(err);
                 }
-                thread::sleep(Duration::from_secs(10));
+                pause(INTERVAL);
             }
         }
     };
@@ -126,6 +129,35 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
             println!("✗ {name} {why}");
             Ok(ExitCode::FAILURE)
         }
+    }
+}
+
+/// What `ask` gives. If GitHub refuses it for a limit, it's asked again once
+/// `wait` has waited the seconds till GitHub takes requests again, unless
+/// that's past `deadline`.
+fn outwait<T>(
+    gh: &Gh,
+    deadline: i64,
+    wait: impl Fn(i64, &Limit),
+    ask: impl Fn() -> Result<T>,
+) -> Result<T> {
+    let mut waits = 0;
+    loop {
+        let answer = ask();
+        let Some(limit) = answer.as_ref().err().and_then(Limit::of) else {
+            return answer;
+        };
+        let now = days::now();
+        // Refused right after a wait, it waits twice as long each time, as
+        // GitHub asks.
+        let least = if waits == 0 { 1 } else { UNSAID << waits };
+        let seconds = least.max(limit.until - now);
+        if now + seconds > deadline {
+            return answer.context("--timeout comes first");
+        }
+        wait(seconds, limit);
+        gh.resume();
+        waits += 1;
     }
 }
 
@@ -203,9 +235,11 @@ fn unpushed(gh: &Gh, head: &str) -> Result<()> {
     if git(&["branch", "--show-current"])? != head {
         return Ok(());
     }
-    // A branch already merged and deleted has nothing to compare with.
-    if gh.git(Path::new("."), &["fetch", "origin", head]).is_err() {
-        return Ok(());
+    match gh.git(Path::new("."), &["fetch", "origin", head]) {
+        Err(err) if Limit::of(&err).is_some() => return Err(err),
+        // A branch already merged and deleted has nothing to compare with.
+        Err(_) => return Ok(()),
+        Ok(_) => {}
     }
     let ahead = git(&["rev-list", "--count", "FETCH_HEAD..HEAD"])?;
     if ahead != "0" {
@@ -593,7 +627,12 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::http::Limits;
+    use crate::http::fake::Fake;
 
     #[test]
     fn reads_remotes() {
@@ -732,6 +771,99 @@ mod tests {
             checks(list, vec![status], CREATED + 600, 0),
             Checks::Waiting(_)
         ));
+    }
+
+    const PR: &str = "repos/me/app/pulls/1";
+    const RUNS: &str = "repos/me/app/actions/runs?head_sha=c1&per_page=100";
+    const TIP: &str = "repos/me/app/git/ref/heads/fix";
+
+    /// A GitHub with a pull request that's passed its checks.
+    fn passed() -> Arc<Fake> {
+        let fake = Fake::new(&[
+            (
+                PR,
+                json!({
+                    "state": "open",
+                    "updated_at": "2026-12-10T12:00:00Z",
+                    "base": { "ref": "main" },
+                    "head": { "ref": "fix", "sha": "c1", "repo": { "full_name": "me/app" } },
+                }),
+            ),
+            (
+                RUNS,
+                json!({ "workflow_runs": [run(1, 7, "completed", Some("success"))] }),
+            ),
+            ("repos/me/app/commits/c1/status", json!({ "statuses": [] })),
+            (TIP, json!({ "object": { "sha": "c1" } })),
+        ]);
+        fake.answer("PUT", &format!("{PR}/merge"), 200, &json!({ "sha": "m1" }));
+        fake
+    }
+
+    #[test]
+    fn waits_out_a_limit_and_then_lands() {
+        let merge = format!("{PR}/merge");
+        let requests = [("GET", PR), ("GET", RUNS), ("GET", TIP), ("PUT", &merge)];
+        for (method, path) in requests {
+            let fake = passed();
+            let retry_after = Some(300);
+            fake.limit(
+                method,
+                path,
+                Limits {
+                    retry_after,
+                    ..Limits::default()
+                },
+            );
+            let gh = fake.gh();
+            let waited = Cell::new(0);
+            let wait = |seconds: i64, _: &Limit| {
+                // Nothing's sent once GitHub has refused, the merge included.
+                let last = fake.asked().pop().unwrap();
+                assert!(last.starts_with(&format!("{method} {path}")), "{last}");
+                assert!((299..=300).contains(&seconds), "{seconds}");
+                waited.set(waited.get() + 1);
+                passed().answers_to(&fake);
+            };
+            let look = || look(&gh, "me/app", 1, 0);
+            let landed = outwait(&gh, days::now() + 600, wait, look).unwrap();
+            assert!(matches!(landed, Look::Merged(merged) if merged.sha == "m1"));
+            assert_eq!(waited.get(), 1, "{method} {path}");
+            assert_eq!(fake.written().len(), 1);
+        }
+    }
+
+    #[test]
+    fn gives_up_on_a_limit_that_outlasts_the_timeout() {
+        let fake = passed();
+        let retry_after = Some(3000);
+        fake.limit(
+            "GET",
+            RUNS,
+            Limits {
+                retry_after,
+                ..Limits::default()
+            },
+        );
+        let gh = fake.gh();
+        let wait = |_: i64, _: &Limit| panic!("it can't wait that long");
+        let look = || look(&gh, "me/app", 1, 0);
+        let err = outwait(&gh, days::now() + 600, wait, look).err().unwrap();
+        assert!(Limit::of(&err).is_some(), "{err:#}");
+        assert_eq!(fake.asked(), [format!("GET {PR}"), format!("GET {RUNS}")]);
+    }
+
+    #[test]
+    fn waits_longer_each_time_its_refused_again() {
+        let fake = passed();
+        fake.limit("GET", PR, Limits::default());
+        let gh = fake.gh();
+        let waits = RefCell::new(Vec::new());
+        let wait = |seconds: i64, _: &Limit| waits.borrow_mut().push(seconds);
+        let look = || look(&gh, "me/app", 1, 0);
+        assert!(outwait(&gh, days::now() + 600, wait, look).is_err());
+        assert_eq!(waits.borrow()[1..], [120, 240, 480]);
+        assert_eq!(fake.asked().len(), 5);
     }
 
     #[test]

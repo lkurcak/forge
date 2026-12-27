@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-27
+
+### Changed
+
+- forge asks GitHub for one thing at a time, where it asked for up to 16, as
+  GitHub's docs say to. A check of 46 repos now takes three minutes, where it
+  took 14 seconds: name the repos you're after.
+- `forge land` looks at a pull request every 30 seconds from the start, not
+  every 10 for the first two minutes.
+
+### Fixed
+
+- Once GitHub refuses a request for one of its limits, forge asks for nothing
+  more: going on may get an account banned. Before, every repo left was asked
+  about, and got an error for each request. Now the run ends with one line
+  that says when GitHub takes requests again, and exits 1. `forge land` waits
+  until then, unless its `--timeout` comes first.
+
 ## [0.21.0] - 2026-12-27
 
 ### Added
