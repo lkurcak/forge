@@ -3,6 +3,10 @@
 //! on this machine. It stands in for a bot's PR per crate, each running CI,
 //! on Actions minutes that may be billed.
 //!
+//! With `[deps] wait_days`, a version has to have been out for that long. It
+//! gets built and tested here, and then merged: by a week after it's out, one
+//! from a hijacked account has mostly been found.
+//!
 //! Repos are cloned into forge's cache directory and kept there, build cache
 //! and all, for the next run. A path dependency leading out of the repo, like
 //! `../../libs/x`, is cloned from the owner's repo named like its last part,
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, bail};
+use semver::Version;
 use serde::Deserialize;
 use serde_json::Value;
 use toml::Table;
@@ -25,6 +30,7 @@ use toml::Table;
 use crate::cargo::{dependency_paths, normalize};
 use crate::gh::{Gh, NewPr, Status};
 use crate::http::says;
+use crate::lock::all_but_moved_back;
 use crate::manifest::{Manifest, Repo};
 use crate::progress::Progress;
 use crate::unmaintained::{self, Advisories, Unmaintained};
@@ -57,7 +63,11 @@ const STATUS: Status = Status {
     description: "Passed locally: cargo clippy -D warnings, cargo test (all features)",
 };
 
-/// `[deps]`: which repos `forge deps` leaves alone.
+/// The first cargo that waits for a version to have been out for some time,
+/// its major and minor version. An older one takes the setting for nothing.
+const FIRST_TO_WAIT: (u64, u64) = (1, 100);
+
+/// `[deps]`: which repos `forge deps` leaves alone, and which versions.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deps {
@@ -65,6 +75,10 @@ pub struct Deps {
     /// Dependabot alerts about their Rust crates (or when named).
     #[serde(default)]
     pub alerts_only: Vec<String>,
+    /// How many days a version must have been out before a Cargo.lock moves
+    /// to it, and before Dependabot's version updates may (which `forge
+    /// check` looks at).
+    pub wait_days: Option<u32>,
 }
 
 /// A repo to update.
@@ -117,6 +131,9 @@ enum Done {
     UpToDate,
     Opened(String),
     WouldOpen,
+    /// A Cargo.toml asks for a version that hasn't been out for `wait_days`:
+    /// what cargo says of it.
+    Waits(String),
     /// A check failed: its command, and the log of the checks.
     Failed(String, PathBuf),
 }
@@ -180,7 +197,8 @@ pub fn run(
     for (i, (name, target)) in targets.iter().enumerate() {
         progress.start(i);
         let log = logs.join(format!("{name}.log"));
-        let result = update(gh, target, &advisories, &root, &log, dry_run);
+        let wait_days = manifest.deps.wait_days;
+        let result = update(gh, target, &advisories, wait_days, &root, &log, dry_run);
         let (mark, text) = match &result {
             Ok((update, done)) => report(update, done),
             Err(err) => ("!", format!("\n    error: {err:#}")),
@@ -261,6 +279,7 @@ fn update(
     gh: &Gh,
     target: &Target,
     advisories: &Advisories,
+    wait_days: Option<u32>,
     root: &Path,
     log: &Path,
     dry_run: bool,
@@ -271,15 +290,11 @@ fn update(
     fetch_path_dependencies(gh, owner, &dir, root)?;
 
     let lock = dir.join("Cargo.lock");
-    let before = fs::read(&lock).context("reading Cargo.lock")?;
-    let out = cargo(&dir, &["update", "--verbose"])
-        .output()
-        .context("running cargo")?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        bail!("cargo update: {}", stderr.trim());
-    }
-    let mut update = parse_update(&stderr);
+    let before = fs::read_to_string(&lock).context("reading Cargo.lock")?;
+    let mut update = match update_lock(&dir, &lock, &before, wait_days)? {
+        Ok(update) => update,
+        Err(TooNew(why)) => return Ok((Update::default(), Done::Waits(why))),
+    };
     let direct = direct_dependencies(&dir)?;
     update.held.retain(|h| direct.contains(&h.name));
 
@@ -291,7 +306,7 @@ fn update(
             .unmaintained
             .retain(|u| built.contains(&(u.name.clone(), u.version.clone())));
     }
-    if before == after.as_bytes() {
+    if before == after {
         return Ok((update, Done::UpToDate));
     }
 
@@ -316,7 +331,7 @@ fn update(
         branch: BRANCH,
         files: &[("Cargo.lock", &after)],
         title: TITLE,
-        body: &body(&update),
+        body: &body(&update, wait_days),
         status: Some(STATUS),
     })?;
     if target.auto_merge {
@@ -324,6 +339,95 @@ fn update(
             .with_context(|| format!("opened {url}"))?;
     }
     Ok((update, Done::Opened(url)))
+}
+
+/// Moves `lock`, the Cargo.lock in `dir` that holds `before`, to the newest
+/// versions its Cargo.toml allows, of those out for `wait_days`.
+///
+/// One that's younger and locked already, like Dependabot's fix for an alert,
+/// stays. A plain `cargo update` would take it back to an older one, so then
+/// this names it every other crate.
+fn update_lock(
+    dir: &Path,
+    lock: &Path,
+    before: &str,
+    wait_days: Option<u32>,
+) -> Result<Result<Update, TooNew>> {
+    if wait_days.is_some() {
+        check_waits(dir)?;
+    }
+    let updated = cargo_update(dir, wait_days, &[])?;
+    if wait_days.is_none() || updated.is_err() {
+        return Ok(updated);
+    }
+    let after = fs::read_to_string(lock).context("reading Cargo.lock")?;
+    let Some(crates) = all_but_moved_back(before, &after)? else {
+        return Ok(updated);
+    };
+    fs::write(lock, before).context("writing Cargo.lock")?;
+    if crates.is_empty() {
+        // Without a name, cargo would update every crate.
+        return Ok(Ok(Update::default()));
+    }
+    cargo_update(dir, wait_days, &crates)
+}
+
+/// Why `cargo update` found no versions to lock: a Cargo.toml asks for one
+/// that hasn't been out for long enough.
+struct TooNew(String);
+
+/// `cargo update` in `dir`: of `crates` alone, unless there are none, and only
+/// to versions out for `wait_days`.
+fn cargo_update(
+    dir: &Path,
+    wait_days: Option<u32>,
+    crates: &[String],
+) -> Result<Result<Update, TooNew>> {
+    let mut cmd = cargo(dir, &["update", "--verbose"]);
+    cmd.args(crates);
+    if let Some(days) = wait_days {
+        cmd.env(
+            "CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE",
+            format!("{days} days"),
+        );
+    }
+    let out = cmd.output().context("running cargo")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        return Ok(Ok(parse_update(&stderr)));
+    }
+    match too_new(&stderr) {
+        Some(why) => Ok(Err(TooNew(why))),
+        None => bail!("cargo update: {}", stderr.trim()),
+    }
+}
+
+/// What `cargo update` says on stderr of a requirement that only versions
+/// younger than the wait meet: the requirement, and one of them.
+fn too_new(stderr: &str) -> Option<String> {
+    let mut lines = stderr.lines().map(str::trim);
+    let version = lines.clone().find(|l| l.contains(" is too new ("))?;
+    let error = lines.find_map(|l| l.strip_prefix("error: "))?;
+    Some(format!("{error}: {version}"))
+}
+
+/// Fails if `dir`'s cargo is too old to wait for a version, which it wouldn't
+/// say.
+fn check_waits(dir: &Path) -> Result<()> {
+    let out = cargo(dir, &["--version"])
+        .output()
+        .context("running cargo")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| Version::parse(v).ok())
+        .with_context(|| format!("no version in {text:?}, from cargo --version"))?;
+    let (major, minor) = FIRST_TO_WAIT;
+    if (version.major, version.minor) < FIRST_TO_WAIT {
+        bail!("[deps] wait_days takes cargo {major}.{minor}, and this repo's is {version}");
+    }
+    Ok(())
 }
 
 /// A repo's mark and the lines after its name.
@@ -334,6 +438,7 @@ fn report(update: &Update, done: &Done) -> (&'static str, String) {
         Done::UpToDate => ("✓", ": up to date".to_owned()),
         Done::Opened(url) => ("↻", format!(": {n} {crates} updated in {url}")),
         Done::WouldOpen => ("↻", format!(": {n} {crates} to update; would open a PR")),
+        Done::Waits(why) => ("-", format!(": waits, as cargo {why}")),
         Done::Failed(command, log) => {
             let tail = fs::read_to_string(log).unwrap_or_default();
             let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -369,9 +474,12 @@ fn unmaintained_lines(found: &[Unmaintained]) -> String {
 }
 
 /// The PR's description: what changed, and what Cargo.toml holds back.
-fn body(update: &Update) -> String {
-    let mut body = String::from(
-        "Cargo.lock at the newest versions Cargo.toml allows.\n\n\
+fn body(update: &Update, wait_days: Option<u32>) -> String {
+    let waited = wait_days.map_or_else(String::new, |days| {
+        format!(", of those out for {days} days or more")
+    });
+    let mut body = format!(
+        "Cargo.lock at the newest versions Cargo.toml allows{waited}.\n\n\
          | Crate | From | To |\n| --- | --- | --- |\n",
     );
     for change in &update.changes {
@@ -400,13 +508,19 @@ fn body(update: &Update) -> String {
 /// `cargo` in `dir`, with plain output. The repo's rust-toolchain.toml picks
 /// the toolchain, as in CI, even when forge runs under `cargo run`, which
 /// sets `RUSTUP_TOOLCHAIN` to its own.
+///
+/// It gets no token of forge's, as it hands its environment to every build
+/// script, macro and test. One that looks for the token still finds it, as
+/// they run as forge's own user: what protects from that is the wait.
 fn cargo(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(args)
         .current_dir(dir)
         .env("CARGO_TERM_COLOR", "never")
         .env_remove("RUSTUP_TOOLCHAIN")
-        .env_remove("RUSTUP_TOOLCHAIN_SOURCE");
+        .env_remove("RUSTUP_TOOLCHAIN_SOURCE")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN");
     cmd
 }
 
@@ -615,8 +729,9 @@ fn parse_tree(output: &str) -> BTreeSet<(String, String)> {
 }
 
 /// What `cargo update --verbose` reports on stderr: `Updating a v1 -> v2`,
-/// `Adding`, `Removing`, `Downgrading`, and `Unchanged a v1 (available: v2)`
-/// for one its requirement holds back.
+/// `Adding`, `Removing`, `Downgrading` and `Unchanged a v1`. Each may end in
+/// `(available: v3)`, for one its requirement holds back, or in
+/// `(available: v3, published 2 days ago)`, for one that's only too young.
 fn parse_update(output: &str) -> Update {
     let version = |words: &[&str]| -> Option<String> {
         let words = words.join(" ");
@@ -634,10 +749,12 @@ fn parse_update(output: &str) -> Update {
             // `Updating crates.io index` has no arrow.
             "Updating" | "Downgrading" => {
                 if let Some(arrow) = rest.iter().position(|w| *w == "->") {
+                    let to = &rest[arrow + 1..];
+                    update.held.extend(held(&name, to));
                     update.changes.push(Change {
                         name,
                         from: version(&rest[..arrow]),
-                        to: version(&rest[arrow + 1..]),
+                        to: version(&to[..to.len().min(1)]),
                     });
                 }
             }
@@ -651,22 +768,31 @@ fn parse_update(output: &str) -> Update {
                 from: version(&rest[..rest.len().min(1)]),
                 to: None,
             }),
-            "Unchanged" => {
-                if let [locked, "(available:", available, ..] = rest {
-                    update.held.push(Held {
-                        name,
-                        locked: locked.trim_start_matches('v').to_owned(),
-                        available: available
-                            .trim_start_matches('v')
-                            .trim_end_matches([')', ','])
-                            .to_owned(),
-                    });
-                }
-            }
+            "Unchanged" => update.held.extend(held(&name, rest)),
             _ => {}
         }
     }
     update
+}
+
+/// The newer version that `name`'s requirement holds back, if `words`, a line
+/// of cargo's from the version locked now on, names one.
+fn held(name: &str, words: &[&str]) -> Option<Held> {
+    let [locked, "(available:", available, more @ ..] = words else {
+        return None;
+    };
+    // It's only too young, and gets its turn.
+    if more.contains(&"published") {
+        return None;
+    }
+    Some(Held {
+        name: name.to_owned(),
+        locked: locked.trim_start_matches('v').to_owned(),
+        available: available
+            .trim_start_matches('v')
+            .trim_end_matches([')', ','])
+            .to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -679,10 +805,16 @@ mod tests {
      Locking 3 packages to latest compatible versions
     Updating anyhow v1.0.90 -> v1.0.104
     Updating toml v1.1.7+spec-1.1.0 -> v1.2.1+spec-1.1.0
+    Updating bevy v0.19.0 -> v0.19.1 (available: v0.20.1)
+    Updating cc v1.13.0 -> v1.15.0 (available: v1.16.0, published 41 hours ago)
+    Updating sign-in v0.1.0 (https://github.com/me/sign-in#25c9c5c7) -> #eec4dd72
+ Downgrading pxfm v0.2.3 -> v0.2.2 (available: v0.2.4, published 42 hours ago)
       Adding foldhash v0.2.0
     Removing once_cell v1.21.4
    Unchanged itoa v1.0.18 (available: v1.0.19)
    Unchanged semver v0.11.0 (available: v1.0.28, requires Rust 1.90)
+   Unchanged js-sys v0.3.107 (available: v0.3.108, published 2 days ago)
+   Unchanged tokio v1.55.0 (published 6 days ago, minimum age 7 days)
 note: to see how you depend on a package, run `cargo tree --invert <dep>@<ver>`
 ";
         let change = |name: &str, from: Option<&str>, to: Option<&str>| Change {
@@ -701,16 +833,53 @@ note: to see how you depend on a package, run `cargo tree --invert <dep>@<ver>`
                 changes: vec![
                     change("anyhow", Some("1.0.90"), Some("1.0.104")),
                     change("toml", Some("1.1.7+spec-1.1.0"), Some("1.2.1+spec-1.1.0")),
+                    change("bevy", Some("0.19.0"), Some("0.19.1")),
+                    change("cc", Some("1.13.0"), Some("1.15.0")),
+                    change(
+                        "sign-in",
+                        Some("0.1.0 (https://github.com/me/sign-in#25c9c5c7)"),
+                        Some("#eec4dd72")
+                    ),
+                    change("pxfm", Some("0.2.3"), Some("0.2.2")),
                     change("foldhash", None, Some("0.2.0")),
                     change("once_cell", Some("1.21.4"), None),
                 ],
                 held: vec![
+                    held("bevy", "0.19.1", "0.20.1"),
                     held("itoa", "1.0.18", "1.0.19"),
                     held("semver", "0.11.0", "1.0.28"),
                 ],
                 unmaintained: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn reads_why_a_repo_waits() {
+        let output = "    Updating crates.io index
+error: failed to select a version for the requirement `tokio = \"^1.55\"`
+  version 1.55.0 is too new (published 6 days ago, minimum age 7 days)
+location searched: crates.io index
+required by package `app v0.1.0 (/home/me/app)`
+help: to preserve the min-publish-age, downgrade the requirement to \"1.54.2\"
+";
+        assert_eq!(
+            too_new(output).unwrap(),
+            "failed to select a version for the requirement `tokio = \"^1.55\"`: \
+             version 1.55.0 is too new (published 6 days ago, minimum age 7 days)"
+        );
+        let output = "error: failed to select a version for the requirement `tokio = \"^3\"`
+candidate versions found which didn't match: 1.55.0, 1.54.2, 1.54.1, ...
+";
+        assert_eq!(too_new(output), None);
+    }
+
+    #[test]
+    fn cargo_gets_no_token() {
+        let cmd = cargo(Path::new("."), &["test"]);
+        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            assert!(cmd.get_envs().any(|var| var == (name.as_ref(), None)));
+        }
     }
 
     #[test]
@@ -800,7 +969,18 @@ toml v1.2.3+spec-1.1.0 (*)
             }],
             unmaintained: Vec::new(),
         };
-        let body = body(&update);
+        let waited = body(&update, Some(7));
+        assert!(
+            waited.starts_with(
+                "Cargo.lock at the newest versions Cargo.toml allows, of those out for 7 days or more.\n"
+            ),
+            "{waited}"
+        );
+        let body = body(&update, None);
+        assert!(
+            body.starts_with("Cargo.lock at the newest versions Cargo.toml allows.\n"),
+            "{body}"
+        );
         assert!(body.contains("| anyhow | 1.0.90 | 1.0.104 |"), "{body}");
         assert!(body.contains("- semver 0.11.0 → 1.0.28"), "{body}");
     }

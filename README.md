@@ -326,6 +326,16 @@ allow are listed too, since taking them means editing it. `--dry-run` stops
 before the PR. A repo whose PR from an earlier run is still open is left
 alone.
 
+With `[deps] wait_days`, a version has to have been out for that many days.
+What's new gets built and tested here, and then merged, and by a week after
+it's out, a version from a hijacked account has mostly been found. The builds
+don't get forge's token either, but they run as your user, so the wait is what
+counts. It takes cargo 1.100 (its `min-publish-age`), and a repo whose
+toolchain is older is an error. A younger version that's locked already, like
+Dependabot's fix for an alert, stays. A repo whose Cargo.toml asks for a
+younger one is left alone until that's old enough. Git dependencies don't
+wait.
+
 It also names the crates each Cargo.lock holds that nobody maintains any
 more, by [RustSec's advisories](https://rustsec.org/advisories/), and what
 brings each in. GitHub's advisory database leaves these out, so Dependabot
@@ -362,10 +372,17 @@ path expects it.
 ```toml
 [deps]
 alerts_only = ["maintenance"]
+wait_days = 7   # none by default
 ```
 
 Repos with a tag in `alerts_only` are only updated while they have open
 Dependabot alerts about Rust crates, unless named on the command line.
+
+`wait_days` is for Dependabot's version updates too: `forge check` reports
+each entry of a repo's `.github/dependabot.yml`, of any ecosystem, that
+doesn't have a `cooldown` with a `default-days` of at least that. Dependabot
+waits 3 days by itself, and never for a security fix, so an entry that opens
+nothing else (`open-pull-requests-limit: 0`) needs none.
 
 ### Committed secrets
 

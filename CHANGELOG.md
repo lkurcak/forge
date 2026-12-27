@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-27
+
+### Added
+
+- `[deps] wait_days` in the manifest: `forge deps` only moves a Cargo.lock to
+  versions that have been out for that many days, by when one from a hijacked
+  account has mostly been found. It takes cargo 1.100. `forge check` reports
+  the version updates in a repo's `dependabot.yml` that wait for less.
+
 ### Changed
 
+- `forge deps` runs cargo without `GH_TOKEN` and `GITHUB_TOKEN`, which every
+  build script and test could read there.
 - `node-ci.yml` runs the repo's `knip` script too, before the build, and fails
   on a file, dependency or export nothing uses. A repo that calls it needs
   [knip](https://knip.dev) as a dev dependency and `"knip": "knip"` among its
@@ -16,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rust-release.yml` closes the formula bumps still open for the repo's older
   versions when it opens a new one. Landing first, an older one would leave the
   new one in conflict.
+
+### Fixed
+
+- `forge deps` listed a crate that moved, but not to the newest version there
+  is, as moved to `1.15.0 (available: v1.16.0)`. If it's its Cargo.toml that
+  holds it back, it's now among those too.
 
 ## [0.20.0] - 2026-12-25
 
@@ -503,7 +520,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prebuilt binaries for Windows, macOS and Linux are attached to each
   [GitHub release](https://github.com/lkurcak/forge/releases).
 
-[Unreleased]: https://github.com/lkurcak/forge/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/lkurcak/forge/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/lkurcak/forge/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/lkurcak/forge/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/lkurcak/forge/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/lkurcak/forge/compare/v0.17.0...v0.18.0
