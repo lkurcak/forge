@@ -7,10 +7,12 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http;
+
+use crate::days;
 
 /// How long one request may take.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -40,7 +42,19 @@ pub struct Response {
     /// The permissions GitHub says the request takes of a token, like
     /// `administration=read`, where it says.
     pub permissions: Option<String>,
+    pub limits: Limits,
     pub body: Vec<u8>,
+}
+
+/// What an answer's headers say of how many requests GitHub takes.
+#[derive(Default, Clone, Copy)]
+pub struct Limits {
+    /// `retry-after`: the seconds to wait before the next one.
+    pub retry_after: Option<i64>,
+    /// `x-ratelimit-remaining`: how many more it takes before `reset`.
+    pub remaining: Option<i64>,
+    /// `x-ratelimit-reset`, in seconds since 1970-01-01.
+    pub reset: Option<i64>,
 }
 
 /// GitHub: the network, or canned answers in tests.
@@ -52,7 +66,114 @@ pub trait Http: Send + Sync {
     fn set_secret(&self, repo: &str, name: &str, value: &[u8]) -> Result<()>;
 }
 
-/// An answer that refused a request.
+/// GitHub refusing to take more requests for now, as there were too many. By
+/// its docs, one that goes on asking may get banned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limit {
+    /// When it takes them again, in seconds since 1970-01-01.
+    pub until: i64,
+    /// What it said.
+    pub message: String,
+}
+
+/// The seconds to wait after a [`Limit`] that doesn't say, by GitHub's docs.
+pub const UNSAID: i64 = 60;
+
+impl Limit {
+    /// The limit that `response`, which came at `now`, refused a request for,
+    /// if it's one.
+    pub fn of_answer(response: &Response, now: i64) -> Option<Self> {
+        if !matches!(response.status, 403 | 429) {
+            return None;
+        }
+        let message = message(&response.body);
+        let Limits {
+            retry_after,
+            remaining,
+            reset,
+        } = response.limits;
+        let until = if let Some(seconds) = retry_after {
+            now + seconds
+        } else if remaining == Some(0) {
+            reset.unwrap_or(now + UNSAID)
+        } else if response.status == 429 || told_of_limit(&message) {
+            now + UNSAID
+        } else {
+            return None;
+        };
+        Some(Self::new(until, &message))
+    }
+
+    /// The first sentence of `message`: the rest is about GitHub Support and
+    /// its terms.
+    fn new(until: i64, message: &str) -> Self {
+        let first = message.split(". ").next().unwrap_or(message);
+        Self {
+            until,
+            message: first.trim_end_matches('.').to_owned(),
+        }
+    }
+
+    /// The limit behind `err`, if that's what it is.
+    pub fn of(err: &anyhow::Error) -> Option<&Self> {
+        err.downcast_ref()
+    }
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { until, message } = self;
+        let until = days::clock(*until);
+        write!(f, "GitHub takes no more requests until {until}: {message}")
+    }
+}
+
+impl std::error::Error for Limit {}
+
+/// Whether GitHub's words for a refusal name a limit on requests: "API rate
+/// limit exceeded", "You have exceeded a secondary rate limit".
+fn told_of_limit(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("rate limit")
+}
+
+/// Why git or gh failed, from what it printed: a [`Limit`] if GitHub refused
+/// it for one, which neither says the end of.
+pub fn failure(stderr: &[u8]) -> anyhow::Error {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    let limit = |line: &&str| {
+        told_of_limit(line) || line.contains("HTTP 429") || line.contains("returned error: 429")
+    };
+    text.lines().find(limit).map_or_else(
+        || anyhow::anyhow!("{text}"),
+        |line| Limit::new(days::now() + UNSAID, line).into(),
+    )
+}
+
+/// What GitHub says in the body of a refusal.
+fn message(body: &[u8]) -> String {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    // "Validation Failed" alone doesn't say what of: `errors` does.
+    let message = body["message"]
+        .as_str()
+        .into_iter()
+        .chain(
+            body["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_str().or_else(|| e["message"].as_str())),
+        )
+        .collect::<Vec<_>>()
+        .join(": ");
+    if message.is_empty() {
+        "refused".to_owned()
+    } else {
+        message
+    }
+}
+
+/// An answer that refused a request, but for a [`Limit`].
 #[derive(Debug, Clone)]
 pub struct Refusal {
     /// The method and path.
@@ -71,28 +192,10 @@ const BEYOND_TOKEN: &str = "Resource not accessible by";
 
 impl Refusal {
     pub fn new(request: &Request, response: &Response) -> Self {
-        let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
-        // "Validation Failed" alone doesn't say what of: `errors` does.
-        let message = body["message"]
-            .as_str()
-            .into_iter()
-            .chain(
-                body["errors"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.as_str().or_else(|| e["message"].as_str())),
-            )
-            .collect::<Vec<_>>()
-            .join(": ");
         Self {
             request: format!("{} {}", request.method, request.path),
             status: response.status,
-            message: if message.is_empty() {
-                "refused".to_owned()
-            } else {
-                message
-            },
+            message: message(&response.body),
             permissions: response.permissions.clone(),
         }
     }
@@ -156,8 +259,6 @@ impl Network {
             .http_status_as_error(false)
             // A renamed repo answers with a redirect, to follow signed in.
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
-            .max_idle_connections(crate::API_WORKERS)
-            .max_idle_connections_per_host(crate::API_WORKERS)
             .user_agent(USER_AGENT)
             .build()
             .into();
@@ -200,10 +301,16 @@ impl Http for Network {
             let value = response.headers().get(name)?;
             value.to_str().ok().map(str::to_owned)
         };
+        let number = |name: &str| header(name)?.parse().ok();
         Ok(Response {
             status: response.status().as_u16(),
             etag: header("etag"),
             permissions: header("x-accepted-github-permissions"),
+            limits: Limits {
+                retry_after: number("retry-after"),
+                remaining: number("x-ratelimit-remaining"),
+                reset: number("x-ratelimit-reset"),
+            },
             body: response
                 .body_mut()
                 .with_config()
@@ -230,10 +337,7 @@ impl Http for Network {
             .write_all(value)?;
         let out = child.wait_with_output()?;
         if !out.status.success() {
-            bail!(
-                "setting secret {name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(failure(&out.stderr).context(format!("setting secret {name}")));
         }
         Ok(())
     }
@@ -262,7 +366,7 @@ pub mod fake {
     use anyhow::Result;
     use serde_json::{Value, json};
 
-    use super::{Http, Request, Response};
+    use super::{Http, Limits, Request, Response};
     use crate::gh::Gh;
 
     #[derive(Default)]
@@ -271,6 +375,8 @@ pub mod fake {
         answers: Mutex<BTreeMap<String, (u16, Vec<u8>)>>,
         /// The permissions a request takes, by method and path.
         permissions: Mutex<BTreeMap<String, String>>,
+        /// What an answer says of the limits, by method and path.
+        limits: Mutex<BTreeMap<String, Limits>>,
         /// Every request, writes with their body.
         asked: Mutex<Vec<String>>,
     }
@@ -293,6 +399,21 @@ pub mod fake {
         /// Refuses a request, saying `message`.
         pub fn refuse(&self, method: &str, path: &str, status: u16, message: &str) {
             self.answer(method, path, status, &json!({ "message": message }));
+        }
+
+        /// Refuses a request as one too many, with what its headers say.
+        pub fn limit(&self, method: &str, path: &str, limits: Limits) {
+            let message = "You have exceeded a secondary rate limit. Please wait a few minutes.";
+            self.refuse(method, path, 403, message);
+            let key = format!("{method} {path}");
+            self.limits.lock().unwrap().insert(key, limits);
+        }
+
+        /// Gives `other` this one's answers, in place of its own.
+        pub fn answers_to(&self, other: &Self) {
+            let answers = self.answers.lock().unwrap().clone();
+            *other.answers.lock().unwrap() = answers;
+            other.limits.lock().unwrap().clear();
         }
 
         /// Refuses a read as beyond the token, for want of `permissions`.
@@ -360,12 +481,15 @@ pub mod fake {
             };
             drop(answers);
             let permissions = self.permissions.lock().unwrap().get(&key).cloned();
+            let limits = self.limits.lock().unwrap().get(&key).copied();
+            let limits = limits.unwrap_or_default();
             let etag = (status == 200).then(|| format!("\"{}\"", String::from_utf8_lossy(&body)));
             if etag.is_some() && etag.as_deref() == request.etag {
                 return Ok(Response {
                     status: 304,
                     etag,
                     permissions,
+                    limits,
                     body: Vec::new(),
                 });
             }
@@ -373,6 +497,7 @@ pub mod fake {
                 status,
                 etag,
                 permissions,
+                limits,
                 body,
             })
         }
@@ -476,9 +601,85 @@ mod tests {
             status,
             etag: None,
             permissions: None,
+            limits: Limits::default(),
             body: body.into(),
         };
         Refusal::new(&request, &response).into()
+    }
+
+    const SECONDARY: &str = r#"{"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}"#;
+
+    #[test]
+    fn knows_a_limit_and_when_it_ends() {
+        let until = |status, retry_after, remaining, reset, body: &str| {
+            let response = Response {
+                status,
+                etag: None,
+                permissions: None,
+                limits: Limits {
+                    retry_after,
+                    remaining,
+                    reset,
+                },
+                body: body.into(),
+            };
+            Limit::of_answer(&response, 1000).map(|limit| limit.until)
+        };
+        let forbidden = r#"{"message": "Forbidden"}"#;
+        // In the order GitHub's docs give: the seconds it names, the time it
+        // names once none are left, or else a minute.
+        let reset = Some(5000);
+        assert_eq!(until(403, Some(30), Some(0), reset, SECONDARY), Some(1030));
+        assert_eq!(until(429, None, Some(0), reset, forbidden), Some(5000));
+        assert_eq!(until(403, None, Some(0), reset, forbidden), Some(5000));
+        assert_eq!(until(403, None, Some(9), reset, SECONDARY), Some(1060));
+        assert_eq!(until(429, None, Some(9), reset, "<html>"), Some(1060));
+        // Any other refusal is one request's alone, and a yes is no limit,
+        // though it was the last.
+        assert_eq!(until(403, None, Some(9), reset, forbidden), None);
+        assert_eq!(until(404, None, Some(0), reset, forbidden), None);
+        assert_eq!(until(200, None, Some(0), reset, "{}"), None);
+    }
+
+    #[test]
+    fn a_limit_says_until_when_and_why() {
+        let limit = Limit::new(
+            10 * 3600 + 31 * 60 + 5,
+            "API rate limit exceeded for user ID 1. If you reach out to GitHub Support for help, please include the request ID.",
+        );
+        assert_eq!(
+            limit.to_string(),
+            "GitHub takes no more requests until 10:32 UTC: API rate limit exceeded for user ID 1"
+        );
+    }
+
+    #[test]
+    fn knows_a_limit_from_what_git_and_gh_print() {
+        for text in [
+            "remote: x\nfatal: unable to access 'https://github.com/me/app.git/': The requested URL returned error: 429",
+            "HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/graphql)",
+            "GraphQL: API rate limit already exceeded for user ID 1.",
+            "HTTP 429: Too Many Requests (https://api.github.com/graphql)",
+        ] {
+            let err = failure(text.as_bytes()).context("listing repos");
+            let limit = Limit::of(&err).expect(text);
+            assert!(!limit.message.contains('\n'), "{limit}");
+        }
+        let err = failure(b"fatal: couldn't find remote ref fix\n");
+        assert!(Limit::of(&err).is_none());
+        assert_eq!(err.to_string(), "fatal: couldn't find remote ref fix");
+    }
+
+    #[test]
+    fn reads_what_the_headers_say_of_the_limits() {
+        let response = "HTTP/1.1 403 Forbidden\r\nRetry-After: 60\r\nX-RateLimit-Remaining: 0\r\n\
+                        X-RateLimit-Reset: 1798000000\r\nContent-Length: 2\r\n\r\n{}";
+        exchange(response, |api| {
+            let limits = send(api, "GET", "repos/me/app", None).limits;
+            assert_eq!(limits.retry_after, Some(60));
+            assert_eq!(limits.remaining, Some(0));
+            assert_eq!(limits.reset, Some(1_798_000_000));
+        });
     }
 
     #[test]

@@ -69,7 +69,8 @@ the base, pulls it and deletes the branch. In a worktree whose base another
 worktree has checked out, it pulls the base there and detaches at it. It
 prints one line once the PR is merged; otherwise the failed jobs, or after
 `--timeout` minutes (45) the unfinished ones, each with its link, and exits
-with 1. The checks are the head commit's workflow runs and commit statuses.
+with 1. The checks are the head commit's workflow runs and commit statuses,
+which it looks at every 30 seconds.
 
 ## Manifest
 
@@ -544,6 +545,22 @@ aren't asked for it, nor the public ones once one of them has refused it
 too. Until then a public repo's refusal may be its own. An organization's
 repos are each asked, since what a member's token may do there goes by their
 role in each.
+
+GitHub also limits how much is asked for in a short time, without saying how
+close one is, and may ban whoever goes on asking once it has refused. So
+forge asks for one thing at a time, as GitHub's docs say to: a check of 46
+repos takes three minutes, and one of a repo you name, seconds. Once GitHub refuses
+for either limit, forge asks for nothing more. The repo it was at is marked
+`!`, those after it are left, and the run ends with when GitHub takes requests
+again, and exits 1:
+
+```text
+! notes
+    error: not done, nor the 12 repos after it
+error: GitHub takes no more requests until 10:32 UTC: You have exceeded a secondary rate limit
+```
+
+`forge land` waits until then and goes on, unless its `--timeout` comes first.
 
 ## Contributing
 

@@ -142,7 +142,9 @@ enum Command {
     /// the branch (in a worktree whose base another worktree has checked
     /// out, it pulls the base there and detaches at it). Prints one line
     /// when it's merged; otherwise the failed (or unfinished) jobs with
-    /// their links, and exits with 1. Needs no manifest.
+    /// their links, and exits with 1. If GitHub refuses for too many
+    /// requests, it asks for nothing until the time GitHub names. Needs no
+    /// manifest.
     Land {
         /// The PR: its number, URL or branch [default: the current branch's]
         pr: Option<String>,
@@ -191,7 +193,7 @@ fn run() -> Result<ExitCode> {
         manifest.fetch_pins(&gh)?;
     }
 
-    match cli.command {
+    let done = match cli.command {
         Command::Check { repos } => sync(&gh, &manifest, &repos, Mode::Check),
         Command::Apply {
             repos,
@@ -202,14 +204,9 @@ fn run() -> Result<ExitCode> {
         Command::Bump { repos, dry_run } => bump(&gh, &manifest, &repos, dry_run),
         Command::Deps { repos, dry_run } => {
             let selected = select(&manifest, &repos)?;
-            Ok(deps::run(
-                &gh,
-                &manifest,
-                &selected,
-                !repos.is_empty(),
-                dry_run,
-                &forge_cache()?,
-            ))
+            let cache = forge_cache()?;
+            let named = !repos.is_empty();
+            deps::run(&gh, &manifest, &selected, named, dry_run, &cache)
         }
         Command::Leaks {
             repos,
@@ -228,6 +225,11 @@ fn run() -> Result<ExitCode> {
             unreachable!("handled before loading a manifest")
         }
         Command::Web { .. } => unreachable!("handled before reading GitHub"),
+    };
+    // Where GitHub stopped the command, that's what the run ends with.
+    match gh.limit() {
+        Some(limit) if done.is_ok() => Err(limit.into()),
+        _ => done,
     }
 }
 
@@ -278,35 +280,32 @@ fn cache_dir() -> Option<PathBuf> {
         .or_else(|| var("LOCALAPPDATA").map(PathBuf::from))
 }
 
-/// How many repositories to work on at once.
+/// How many repositories to work on at once, where that's more than asking
+/// GitHub, which [`Gh`] does one request at a time.
 const WORKERS: usize = 8;
-
-/// As many, where the work is waiting for the GitHub API, which takes about a
-/// third of a second to answer anything. GitHub allows 100 requests at once.
-const API_WORKERS: usize = 16;
 
 fn sync(gh: &Gh, manifest: &Manifest, names: &[String], mode: Mode) -> Result<ExitCode> {
     let repos = select(manifest, names)?;
     let progress = Progress::new(&repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>());
     let mut failed = false;
 
-    in_parallel(
-        API_WORKERS,
-        &repos,
-        |i, repo| {
-            progress.start(i);
-            let outcome = reconcile(gh, manifest, repo, mode);
-            progress.finish(i, mark(&outcome, mode));
-            outcome
-        },
-        |i, outcome| {
-            progress.report(i, &report(&repos[i].name, &outcome, mode));
-            failed |= !outcome.errors.is_empty()
-                || !outcome.manual.is_empty()
-                || !outcome.behind.is_empty()
-                || (mode == Mode::Check && !outcome.drift.is_empty());
-        },
-    );
+    for (i, repo) in repos.iter().enumerate() {
+        progress.start(i);
+        let mut outcome = reconcile(gh, manifest, repo, mode);
+        let limited = gh.limit().is_some();
+        if limited {
+            outcome = cut_short(outcome, mode, repos.len() - i - 1);
+        }
+        progress.finish(i, mark(&outcome, mode));
+        progress.report(i, &report(&repo.name, &outcome, mode));
+        failed |= !outcome.errors.is_empty()
+            || !outcome.manual.is_empty()
+            || !outcome.behind.is_empty()
+            || (mode == Mode::Check && !outcome.drift.is_empty());
+        if limited {
+            break;
+        }
+    }
     // Nothing says the repos are in line where forge couldn't look.
     if let Some(unread) = unread_report(&gh.unread()) {
         println!("{unread}");
@@ -318,6 +317,26 @@ fn sync(gh: &Gh, manifest: &Manifest, names: &[String], mode: Mode) -> Result<Ex
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// What to say of the repo GitHub's limit stopped forge in, with `left` more
+/// to go: what forge fixed there. Without what it couldn't read, the rest may
+/// be wrong.
+fn cut_short(outcome: Outcome, mode: Mode, left: usize) -> Outcome {
+    let after = match left {
+        0 => String::new(),
+        1 => ", nor the repo after it".to_owned(),
+        _ => format!(", nor the {left} repos after it"),
+    };
+    Outcome {
+        drift: if mode.applies() {
+            outcome.drift
+        } else {
+            Vec::new()
+        },
+        errors: vec![format!("not done{after}")],
+        ..Outcome::default()
+    }
 }
 
 fn mark(outcome: &Outcome, mode: Mode) -> &'static str {
@@ -381,12 +400,11 @@ fn unread_report(unread: &[Unread]) -> Option<String> {
     Some(text)
 }
 
-/// Maps `items` through `f` on `workers` threads, handing each result to `emit`
+/// Maps `items` through `f` on [`WORKERS`] threads, handing each result to `emit`
 /// as soon as it and every result before it are in, so output keeps the
 /// items' order without waiting for all of them. `f` and `emit` get the
 /// item's index too.
 fn in_parallel<T: Sync, R: Send>(
-    workers: usize,
     items: &[T],
     f: impl Fn(usize, &T) -> R + Sync,
     emit: impl FnMut(usize, R) + Send,
@@ -403,7 +421,7 @@ fn in_parallel<T: Sync, R: Send>(
         emit,
     });
     thread::scope(|scope| {
-        for _ in 0..workers.min(items.len()) {
+        for _ in 0..WORKERS.min(items.len()) {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -442,8 +460,8 @@ fn select<'a>(manifest: &'a Manifest, names: &[String]) -> Result<Vec<&'a Repo>>
 }
 
 fn list(gh: &Gh, manifest: &Manifest) -> Result<ExitCode> {
-    let calls = |repo: &Repo| {
-        manifest
+    for repo in &manifest.repos {
+        let calls: Vec<String> = manifest
             .workflows
             .iter()
             .filter_map(
@@ -453,27 +471,23 @@ fn list(gh: &Gh, manifest: &Manifest) -> Result<ExitCode> {
                     Err(err) => Some(format!("error: {err:#}")),
                 },
             )
-            .collect::<Vec<_>>()
-    };
-    in_parallel(
-        API_WORKERS,
-        &manifest.repos,
-        |_, repo| calls(repo),
-        |i, calls| {
-            let repo = &manifest.repos[i];
-            let tags: Vec<_> = repo.tags.iter().map(|t| format!("#{t}")).collect();
-            println!(
-                "{:<20} {:<16} {}",
-                repo.name,
-                tags.join(" "),
-                calls.join(" | ")
-            );
-        },
-    );
+            .collect();
+        if gh.limit().is_some() {
+            break;
+        }
+        let tags: Vec<_> = repo.tags.iter().map(|t| format!("#{t}")).collect();
+        println!(
+            "{:<20} {:<16} {}",
+            repo.name,
+            tags.join(" "),
+            calls.join(" | ")
+        );
+    }
 
     let unmanaged: Vec<_> = gh
         .source_repos(&manifest.owner)?
         .into_iter()
+        .map(|repo| repo.name)
         .filter(|name| !manifest.repos.iter().any(|r| &r.name == name))
         .collect();
     if !unmanaged.is_empty() {
@@ -512,6 +526,7 @@ fn bump(gh: &Gh, manifest: &Manifest, names: &[String], dry_run: bool) -> Result
                     repo.name, file, pin.version, latest.tag
                 ),
                 Ok(None) => {}
+                Err(err) if gh.limit().is_some() => return Err(err.context(repo.name.clone())),
                 Err(err) => {
                     failed = true;
                     eprintln!("{} {file}: error: {err:#}", repo.name);
@@ -547,7 +562,86 @@ fn stale(gh: &Gh, manifest: &Manifest, days: i64) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::http::Limits;
+    use crate::http::fake::Fake;
+
+    const APPLY: Mode = Mode::Apply {
+        update_secrets: false,
+    };
+
+    /// A manifest of `me`'s repos `a`, `b` and `c`, that wants no wikis.
+    fn manifest(name: &str) -> Manifest {
+        let path = std::env::temp_dir().join(format!("forge-{name}-{}.toml", std::process::id()));
+        let text = "owner = \"me\"\n[settings]\nhas_wiki = false\nhas_projects = false\n\
+                    [repos.a]\n[repos.b]\n[repos.c]\n";
+        fs::write(&path, text).unwrap();
+        let manifest = Manifest::load(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        manifest
+    }
+
+    /// GitHub, with those three repos, each with a wiki.
+    fn github() -> std::sync::Arc<Fake> {
+        let repo = json!({ "private": true, "has_wiki": true, "has_projects": false });
+        Fake::new(&["repos/me/a", "repos/me/b", "repos/me/c"].map(|path| (path, repo.clone())))
+    }
+
+    #[test]
+    fn a_check_ends_where_github_takes_no_more_requests() {
+        let manifest = manifest("limit-check");
+        let whole = |fake: &std::sync::Arc<Fake>| {
+            let gh = fake.gh();
+            let code = sync(&gh, &manifest, &[], Mode::Check).unwrap();
+            assert_eq!(code, ExitCode::FAILURE);
+            (gh.limit().is_some(), fake.asked())
+        };
+        let (limited, asked) = whole(&github());
+        assert!(!limited);
+        assert!(asked.contains(&"GET repos/me/c".to_owned()), "{asked:?}");
+
+        // Refused at each of its requests in turn, that's the last one.
+        for (i, request) in asked.iter().enumerate() {
+            let fake = github();
+            let (method, path) = request.split_once(' ').unwrap();
+            fake.limit(method, path, Limits::default());
+            assert_eq!(whole(&fake), (true, asked[..=i].to_vec()));
+        }
+    }
+
+    #[test]
+    fn an_apply_writes_nothing_after_a_limit() {
+        let manifest = manifest("limit-apply");
+        let fake = github();
+        fake.limit("PATCH", "repos/me/b", Limits::default());
+        let code = sync(&fake.gh(), &manifest, &[], APPLY).unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let body = r#"{"has_projects":false,"has_wiki":false}"#;
+        let asked = fake.asked();
+        assert_eq!(asked.last(), Some(&format!("PATCH repos/me/b {body}")));
+        assert!(asked.contains(&format!("PATCH repos/me/a {body}")));
+    }
+
+    #[test]
+    fn what_a_limit_cut_short_says_only_whats_sure() {
+        let outcome = || Outcome {
+            drift: vec!["settings.has_wiki: expected false, found true".to_owned()],
+            manual: vec!["ci.yml: missing".to_owned()],
+            errors: vec!["GitHub takes no more requests".to_owned()],
+            ..Outcome::default()
+        };
+        let said = |mode, left| report("a", &cut_short(outcome(), mode, left), mode);
+        assert_eq!(
+            said(Mode::Check, 12),
+            "! a\n    error: not done, nor the 12 repos after it"
+        );
+        assert_eq!(
+            said(APPLY, 0),
+            "! a\n    settings.has_wiki: expected false, found true\n    error: not done"
+        );
+    }
 
     #[test]
     fn what_the_token_may_not_read_is_said_once() {

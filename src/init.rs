@@ -19,7 +19,7 @@ pub fn run(path: &Path, owner: Option<String>) -> Result<()> {
         Some(owner) => owner,
         None => Gh::active_user()?,
     };
-    let repos = Gh::new(&owner)?.source_repo_summaries(&owner)?;
+    let repos = Gh::new(&owner)?.source_repos(&owner)?;
     fs::write(path, manifest(&owner, &repos))
         .with_context(|| format!("writing {}", path.display()))?;
     println!(

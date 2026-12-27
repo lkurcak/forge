@@ -29,7 +29,7 @@ use toml::Table;
 
 use crate::cargo::{dependency_paths, normalize};
 use crate::gh::{Gh, NewPr, Status};
-use crate::http::says;
+use crate::http::{Limit, says};
 use crate::lock::all_but_moved_back;
 use crate::manifest::{Manifest, Repo};
 use crate::progress::Progress;
@@ -149,27 +149,27 @@ pub fn run(
     named: bool,
     dry_run: bool,
     cache: &Path,
-) -> ExitCode {
-    let mut plans: Vec<Option<Result<Plan>>> = repos.iter().map(|_| None).collect();
-    crate::in_parallel(
-        crate::API_WORKERS,
-        repos,
-        |_, repo| plan(gh, manifest, repo, named),
-        |i, plan| plans[i] = Some(plan),
-    );
+) -> Result<ExitCode> {
+    let mut plans = Vec::new();
+    for repo in repos {
+        let plan = plan(gh, manifest, repo, named);
+        plans.push(unless_limited(&repo.name, plan)?);
+    }
 
     let root = cache.join("repos");
     let mut failed = false;
     // The updates go on without them.
-    let advisories = fetch_advisories(gh, &root).unwrap_or_else(|err| {
+    let database = unmaintained::DATABASE.0;
+    let advisories = unless_limited(database, fetch_advisories(gh, &root))?;
+    let advisories = advisories.unwrap_or_else(|err| {
         failed = true;
-        println!("! {}\n    error: {err:#}", unmaintained::DATABASE.0);
+        println!("! {database}\n    error: {err:#}");
         Advisories::default()
     });
 
     let mut targets = Vec::new();
     for (repo, plan) in repos.iter().zip(plans) {
-        match plan.expect("every repo is planned") {
+        match plan {
             Ok(Plan::Update(target)) => targets.push((repo.name.as_str(), target)),
             Ok(Plan::Skip { why, lock }) => {
                 let found = lock.map_or_else(|| Ok(Vec::new()), |lock| advisories.find(&lock));
@@ -199,6 +199,7 @@ pub fn run(
         let log = logs.join(format!("{name}.log"));
         let wait_days = manifest.deps.wait_days;
         let result = update(gh, target, &advisories, wait_days, &root, &log, dry_run);
+        let result = unless_limited(name, result)?;
         let (mark, text) = match &result {
             Ok((update, done)) => report(update, done),
             Err(err) => ("!", format!("\n    error: {err:#}")),
@@ -208,10 +209,19 @@ pub fn run(
         progress.report(i, &format!("{mark} {name}{text}"));
     }
 
-    if failed {
+    Ok(if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+/// `result`, of what was done for `name`, unless it's that GitHub takes no more
+/// requests: that ends the run, where another error is `name`'s alone.
+fn unless_limited<T>(name: &str, result: Result<T>) -> Result<Result<T>> {
+    match result {
+        Err(err) if Limit::of(&err).is_some() => Err(err.context(name.to_owned())),
+        result => Ok(result),
     }
 }
 
