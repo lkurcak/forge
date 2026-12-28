@@ -898,6 +898,30 @@ jobs:
         }
     }
 
+    /// rust-ci's `deno` job checks what light's one job does, and light's
+    /// steps for it wait for the input.
+    #[test]
+    fn light_checks_scripts_alike() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/rust-ci.yml");
+        let yaml = yaml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let steps = |job: &str| -> Vec<Value> {
+            let steps = yaml["jobs"][job]["steps"].as_array().unwrap().iter();
+            let deno = |step: &&Value| step["run"].as_str().is_some_and(|run| run.contains("deno"));
+            steps.filter(deno).cloned().collect()
+        };
+        let runs =
+            |steps: &[Value]| -> Vec<Value> { steps.iter().map(|s| s["run"].clone()).collect() };
+        let light = steps("ok");
+        assert_eq!(light.len(), 4);
+        assert_eq!(runs(&light), runs(&steps("deno")));
+        for step in &light {
+            assert_eq!(
+                step["if"],
+                "inputs.light && inputs.deno && steps.changes.outputs.checked != 'false'"
+            );
+        }
+    }
+
     #[test]
     fn reads_a_call() {
         let shared = shared();

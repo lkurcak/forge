@@ -268,7 +268,9 @@ moves along with compatible changes:
   requests and pushes test on Linux and Windows. `test-cache: true`
   gives each slow test's job a directory, `FORGE_TEST_CACHE`, kept from the
   default branch's last run of it, for what a test can take from there
-  rather than make again.
+  rather than make again. `deno: true` checks the scripts a repo has beside
+  its Rust, a page's say, with [Deno](https://deno.com)'s `fmt --check`, `lint`
+  and `test`; the repo's `deno.json` says which files each takes.
 - [`rust-release.yml`](.github/workflows/rust-release.yml): on a `vX.Y.Z`
   tag, publishes to crates.io through trusted publishing, attaches binaries
   to the GitHub release, and bumps the formula in `{owner}/homebrew-tap` and

@@ -123,6 +123,18 @@ name: Rust CI
 # were 95 of the 240 seconds Windows's test job took to build, and 44 of
 # Linux's 117.
 #
+# A repo with scripts of its own beside the Rust, a page's say, has them checked
+# too:
+#
+#   with:
+#     deno: true
+#
+# `deno fmt --check`, `deno lint` and `deno test` then run, with the latest Deno,
+# as Rust is the latest stable. The repo's deno.json says which files each takes:
+# without one, that's every file Deno knows, Markdown too. The tests may read the
+# repo's files and nothing else, and a repo without any passes. It's a job of its
+# own, or with light, steps of its one job. What npm builds is node-ci.yml's.
+#
 # A repo shipping a container image lets the call publish packages:
 #
 #   jobs:
@@ -153,8 +165,9 @@ name: Rust CI
 #     container: true   # if it ships one
 #
 # Pull requests, the weekly run and manual runs then get one Linux job, `ok`,
-# running fmt, clippy and the tests (`tests: false` leaves them out), so the
-# setup and the build cache are paid for once. Nothing else runs: no docs,
+# running fmt, clippy and the tests (`tests: false` leaves them out), and with
+# `deno: true` the scripts' checks, so the setup and the build cache are paid
+# for once. Nothing else runs: no docs,
 # packaging, MSRV, macOS, Windows or images. A push runs nothing but the
 # image, built and published for linux/amd64 (`arm64: true` adds
 # linux/arm64); the pull request already checked what landed. Every job is
@@ -254,6 +267,13 @@ on:
           Test the workspace with the oldest Rust it supports, the highest
           rust-version among its packages' Cargo.toml, which must set one:
           for libraries, whose users build them with their own Rust.
+        type: boolean
+        default: false
+      deno:
+        description: >-
+          The repo has scripts of its own, JavaScript or TypeScript that npm
+          doesn't build: check them with `deno fmt --check`, `deno lint` and
+          `deno test`, on the files its deno.json names. See the header.
         type: boolean
         default: false
       container:
@@ -359,6 +379,8 @@ env:
   # Bare-metal ARM: anything reaching for std, in the crate or its
   # dependencies, fails to build here.
   NO_STD_TARGET: thumbv7em-none-eabi
+  # The latest release's build for Linux.
+  DENO_URL: https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
   # From Bevy's Linux setup guide: audio, input, windowing and GL.
   BEVY_LINUX_PACKAGES: >-
     libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
@@ -576,6 +598,25 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
+
+  deno:
+    needs: changes
+    if: ${{ inputs.deno && !inputs.light && needs.changes.outputs.checked != 'false' }}
+    permissions:
+      contents: read
+    runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Deno
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/deno.zip" "$DENO_URL"
+          unzip -q -o "$RUNNER_TEMP/deno.zip" -d "$RUNNER_TEMP/deno"
+          echo "$RUNNER_TEMP/deno" >>"$GITHUB_PATH"
+      - run: deno fmt --check
+      - run: deno lint
+      - run: deno test --permit-no-files --allow-read=.
 
   clippy:
     needs: changes
@@ -1200,7 +1241,7 @@ jobs:
       ${{ !inputs.light && always()
       || inputs.light && !cancelled() && github.event_name != 'push'
       && (github.head_ref != 'forge/deps' || inputs.no-std) }}
-    needs: [changes, fmt, clippy, test, slow-tests, doc, package, msrv, no-std, container, container-publish]
+    needs: [changes, fmt, deno, clippy, test, slow-tests, doc, package, msrv, no-std, container, container-publish]
     permissions:
       contents: read
     runs-on: ${{ vars.FORGE_RUNNER || 'ubuntu-latest' }}
@@ -1286,6 +1327,18 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # one argument per package
           sudo apt-get update && sudo apt-get install -y --no-install-recommends $BEVY_LINUX_PACKAGES
+      - if: inputs.light && inputs.deno && steps.changes.outputs.checked != 'false'
+        name: Install Deno
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/deno.zip" "$DENO_URL"
+          unzip -q -o "$RUNNER_TEMP/deno.zip" -d "$RUNNER_TEMP/deno"
+          echo "$RUNNER_TEMP/deno" >>"$GITHUB_PATH"
+      - if: inputs.light && inputs.deno && steps.changes.outputs.checked != 'false'
+        run: deno fmt --check
+      - if: inputs.light && inputs.deno && steps.changes.outputs.checked != 'false'
+        run: deno lint
+      - if: inputs.light && inputs.deno && steps.changes.outputs.checked != 'false'
+        run: deno test --permit-no-files --allow-read=.
       - if: inputs.light && steps.changes.outputs.checked != 'false'
         run: cargo fmt --all --check
       # Pull requests start from the default branch's cache, and a pull
