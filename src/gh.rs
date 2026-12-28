@@ -552,6 +552,18 @@ impl Gh {
         Ok(Some(String::from_utf8(bytes)?))
     }
 
+    /// The path of every file on `repo`'s default branch, but for those GitHub
+    /// leaves out past 100,000.
+    pub fn files(&self, repo: &str) -> Result<Vec<String>> {
+        let tree = self.tree(repo, HEAD)?;
+        Ok(tree
+            .entries
+            .iter()
+            .filter(|(_, (mode, _))| Kind::of(mode) == Kind::File)
+            .map(|(path, _)| path.clone())
+            .collect())
+    }
+
     /// The names of the files in a directory of `repo`'s default branch, or
     /// `None` if it doesn't exist.
     pub fn dir(&self, repo: &str, path: &str) -> Result<Option<Vec<String>>> {

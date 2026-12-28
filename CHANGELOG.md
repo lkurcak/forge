@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-28
+
+### Added
+
+- `rust-ci.yml` takes `deno: true`, for a repo with scripts of its own beside
+  the Rust, a page's say: `deno fmt --check`, `deno lint` and `deno test`, on
+  the files its `deno.json` names.
+- `scripts_need = "deno"` on a tag in the manifest: `forge check` reports a
+  repo with JavaScript or TypeScript of its own that CI doesn't check.
+
 ## [0.24.0] - 2026-12-28
 
 ### Added

@@ -193,9 +193,15 @@ without a table is just a label. A tag can carry:
   fails. A package with tests, examples, benches or more binaries, that the
   workspace's others depend on, or with a `[lib]` table, isn't reported;
 - `dockerfile_runs = [...]`, commands some `RUN` of the root Dockerfile must
-  run.
+  run;
+- `scripts_need = "deno"`: a repo with JavaScript or TypeScript of its own has
+  that tag too, which `deno: true` brings in its call of `rust-ci.yml`, or
+  declines it with `no-deno`. Otherwise a page whose script doesn't even parse
+  passes CI. A script isn't the repo's own if it's minified, in a `vendor`,
+  `third_party` or `node_modules` directory, or anywhere under a directory with
+  a `package.json`, whose own build is there to check it.
 
-Lints, libraries, Dockerfiles and workflow calls are only reported, since
+Lints, libraries, Dockerfiles, scripts and workflow calls are only reported, since
 fixing them means committing to the repo.
 
 ### Shared workflows

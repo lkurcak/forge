@@ -140,6 +140,10 @@ struct RawTag {
     /// Commands some `RUN` instruction of the root Dockerfile must run.
     #[serde(default)]
     dockerfile_runs: Vec<String>,
+    /// The tag a repo with scripts of its own must have, or `no-{tag}` to
+    /// decline it.
+    #[serde(default)]
+    scripts_need: Option<String>,
 }
 
 /// A deployment environment a tag needs.
@@ -272,6 +276,7 @@ struct Tag {
     lints: Lints,
     forbid_lone_lib: bool,
     dockerfile_runs: Vec<String>,
+    scripts_need: Option<String>,
 }
 
 /// What a repository needs, from its manifest tags plus the tags its calls
@@ -310,6 +315,8 @@ pub struct Needs {
     pub forbid_lone_lib: bool,
     /// Commands some `RUN` instruction of the root Dockerfile must run.
     pub dockerfile_runs: Vec<String>,
+    /// Tags a repo with scripts of its own must have, and lacks.
+    pub scripts_need: Vec<String>,
 }
 
 /// The self-hosted runners a repo must have.
@@ -421,6 +428,7 @@ impl Manifest {
                     lints: tag.lints,
                     forbid_lone_lib: tag.forbid_lone_lib,
                     dockerfile_runs: tag.dockerfile_runs,
+                    scripts_need: tag.scripts_need,
                 };
                 Ok((name, tag))
             })
@@ -548,6 +556,7 @@ impl Manifest {
             push_new(&mut needs.calls, &tag.calls);
             needs.forbid_lone_lib |= tag.forbid_lone_lib;
             push_new(&mut needs.dockerfile_runs, &tag.dockerfile_runs);
+            push_new(&mut needs.scripts_need, tag.scripts_need.as_slice());
             needs.settings.extend(tag.settings.clone());
             for (name, environment) in &tag.environments {
                 let needed = needs.environments.entry(name.clone()).or_default();
@@ -571,6 +580,9 @@ impl Manifest {
         needs
             .calls
             .retain(|call| !needs.tags.contains(&format!("no-{call}")));
+        needs
+            .scripts_need
+            .retain(|tag| !needs.tags.contains(tag) && !needs.tags.contains(&format!("no-{tag}")));
 
         if repo.release_tag_prefix.is_some() {
             push_new(&mut needs.release_targets, &repo.release_targets);
@@ -863,6 +875,42 @@ mod tests {
             [BUILDKIT_VARIABLE, RUNNER_VARIABLE]
         );
         assert_eq!(public.runners, Some(Runners::None));
+    }
+
+    #[test]
+    fn scripts_need_the_input_that_checks_them() {
+        let dir = std::env::temp_dir().join(format!("forge-scripts-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forge.toml");
+        let manifest = |tags: &str| {
+            let text = format!(
+                "owner = \"me\"\n\
+                 [workflows]\n\
+                 \"ci.yml\" = \"lkurcak/forge/.github/workflows/rust-ci.yml@v1\"\n\
+                 [tags.rust-ci]\nscripts_need = \"deno\"\n\
+                 [repos.app]\ntags = {tags}\n"
+            );
+            fs::write(&path, text).unwrap();
+            let mut manifest = Manifest::load(&path).unwrap();
+            manifest.fetch_workflows(crate::workflow::local).unwrap();
+            manifest
+        };
+        let needed = |tags: &str, with: &str| {
+            let manifest = manifest(tags);
+            let text = format!(
+                "on: push\njobs:\n  ci:\n    uses: lkurcak/forge/.github/workflows/rust-ci.yml@v1\n{with}"
+            );
+            let call = manifest.workflows[0].parse_call(&text).unwrap();
+            manifest
+                .needs(&manifest.repos[0], &[call], true)
+                .scripts_need
+        };
+        assert_eq!(needed("[]", ""), ["deno"]);
+        assert_eq!(needed("[]", "    with:\n      deno: false"), ["deno"]);
+        let none = Vec::<String>::new();
+        assert_eq!(needed("[]", "    with:\n      deno: true"), none);
+        assert_eq!(needed(r#"["no-deno"]"#, ""), none);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
