@@ -73,6 +73,11 @@ rulesets = ["protect-release-tags"]
 [tags.rust-release.environments.release]
 deploy_tags = ["v*"]
 
+# A repo that calls rust-ci and has scripts of its own, a page's say, has them
+# checked too, with `deno: true`.
+[tags.rust-ci]
+scripts_need = "deno"
+
 # Container images compile their dependencies in a cached layer of their own.
 [tags.container]
 dockerfile_runs = ["cargo chef cook"]

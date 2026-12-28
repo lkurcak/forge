@@ -281,8 +281,8 @@ impl Outcome {
 }
 
 /// What's wrong with the default branch's files: lints the Cargo manifests
-/// lack, a library only its own binary uses, and commands the Dockerfile
-/// lacks. Only reported, since the fix is a commit.
+/// lack, a library only its own binary uses, commands the Dockerfile lacks,
+/// and scripts nothing checks. Only reported, since the fix is a commit.
 fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
     if !needs.lints.is_empty() || needs.forbid_lone_lib {
         match Workspace::read(gh, repo) {
@@ -312,6 +312,20 @@ fn files_drift(gh: &Gh, repo: &str, needs: &Needs, outcome: &mut Outcome) {
                 .manual
                 .push("Dockerfile: missing at the root".into()),
             Err(err) => outcome.fail(&err),
+        }
+    }
+
+    for tag in &needs.scripts_need {
+        let files = outcome.value(gh.files(repo)).unwrap_or_default();
+        let scripts = crate::scripts::own(&files);
+        if let Some(first) = scripts.first() {
+            let more = match scripts.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            outcome.manual.push(format!(
+                "{first}{more}: nothing checks the repo's scripts: have CI do it (`{tag}: true`), or tag it no-{tag}"
+            ));
         }
     }
 }
@@ -951,6 +965,32 @@ mod tests {
             found(&[("CLAUDE.md", 5), ("NOTES.md", 0)]),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn scripts_nothing_checks_are_reported() {
+        let found = |files: &[(&str, &str)], needs: &Needs| {
+            let fake = Fake::new(&[]);
+            fake.files("me/app", files);
+            let mut outcome = Outcome::default();
+            files_drift(&fake.gh(), "me/app", needs, &mut outcome);
+            assert_eq!(outcome.errors, Vec::<String>::new());
+            outcome.manual
+        };
+        let needs = Needs {
+            scripts_need: vec!["deno".to_owned()],
+            ..Needs::default()
+        };
+        let page = [("src/app.js", ""), ("src/main.rs", ""), ("src/sync.js", "")];
+        let told =
+            "nothing checks the repo's scripts: have CI do it (`deno: true`), or tag it no-deno";
+        assert_eq!(
+            found(&page, &needs),
+            [format!("src/app.js and 1 more: {told}")]
+        );
+        assert_eq!(found(&page[..2], &needs), [format!("src/app.js: {told}")]);
+        assert_eq!(found(&page[1..2], &needs), Vec::<String>::new());
+        assert_eq!(found(&page, &Needs::default()), Vec::<String>::new());
     }
 
     #[test]

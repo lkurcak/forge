@@ -17,6 +17,7 @@ mod progress;
 mod reconcile;
 mod release;
 mod runs;
+mod scripts;
 mod stale;
 mod unmaintained;
 mod web;
