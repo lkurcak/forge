@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `forge winget` lists your open pull requests in microsoft/winget-pkgs, and
+  whose turn each is by its labels: winget's reviewers', or yours to look
+  into. A label forge doesn't know, or two weeks without news, makes it yours.
+  It shows what a reviewer wrote last, too.
+
+### Changed
+
+- `forge check` says the same of the latest release's pull request there, and
+  reports one that's yours to look into. Before, any open one was pending.
+
 ## [0.22.0] - 2026-12-27
 
 ### Changed

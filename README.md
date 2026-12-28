@@ -52,6 +52,7 @@ forge stale [--days 90]     # open issues and PRs nobody has touched in that lon
 forge bump [--dry-run] [REPO…]  # open PRs moving [pins] to the latest release
 forge deps [--dry-run] [REPO…]  # a PR per Rust repo updating Cargo.lock, tested here first
 forge leaks [--public] [--full] [REPO…]  # secrets committed to private repos
+forge winget [REPO…]        # your open winget-pkgs PRs, and whose turn each is
 forge web [REPO…]           # deployed sites' icons, app manifest and health check
 forge land [PR]             # wait for a PR's checks, merge it, pull its base
 forge init [--owner NAME]   # write a starter manifest
@@ -410,6 +411,29 @@ list the id to stop reporting it:
 [leaks]
 ignore = ["home-server:2f1c…:docker/.env:generic-api-key:12"]
 ```
+
+### Pull requests in winget-pkgs
+
+A release reaches winget by a pull request in
+[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), whose
+pipeline and moderators say through labels what they found. `forge check`
+reads those of the latest release's: one that waits for winget's reviewers is
+pending, and one for you to look into is reported to fix by hand. That's one
+with a label that asks something of you, or that forge doesn't know, or that
+has had no news for two weeks.
+
+`forge winget` lists every open one for a package named `{owner}.…`, older
+versions' too, each with its link, what its labels say and what a person other
+than its author wrote there last, and exits 1 if one is yours to look into:
+
+```
+✓ New version: you.tool version 1.2.0
+    https://github.com/microsoft/winget-pkgs/pull/12345
+    waiting for winget's reviewers: Policy-Test-1.2 (A potential product security policy issue requires manual review)
+```
+
+It doesn't read the pipeline's logs on Azure DevOps, nor see one that was
+closed: `forge check` says when no open pull request adds the latest release.
 
 ### Deployed sites
 
