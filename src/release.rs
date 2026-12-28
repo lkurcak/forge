@@ -7,9 +7,11 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::cargo::Workspace;
+use crate::days;
 use crate::gh::Gh;
 use crate::http::not_found;
 use crate::manifest::{Needs, Repo};
+use crate::winget;
 
 /// The repo holding the Homebrew formulas, under the manifest's owner.
 const TAP: &str = "homebrew-tap";
@@ -195,7 +197,7 @@ fn homebrew(
 }
 
 /// The package is `{owner}.{name}`; versions show up in winget-pkgs once a
-/// moderator merges their PR.
+/// moderator merges their PR. One that's the owner's to look into is a problem.
 fn winget(gh: &Gh, owner: &str, name: &str, version: &str, findings: &mut Findings) -> Result<()> {
     let id = format!("{owner}.{name}");
     let initial = owner
@@ -219,20 +221,27 @@ fn winget(gh: &Gh, owner: &str, name: &str, version: &str, findings: &mut Findin
     }
 
     let query = format!("repo:microsoft/winget-pkgs+is:pr+is:open+in:title+{id}+{version}");
-    let pr = gh.get(&format!("search/issues?q={query}"))?["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|pr| {
-            pr["title"]
-                .as_str()
-                .is_some_and(|t| t.contains(&id) && t.ends_with(&format!("version {version}")))
-        })
-        .and_then(|pr| pr["number"].as_u64());
+    let found = gh.get(&format!("search/issues?q={query}"))?;
+    let pr = found["items"].as_array().into_iter().flatten().find(|pr| {
+        pr["title"]
+            .as_str()
+            .is_some_and(|t| t.contains(&id) && t.ends_with(&format!("version {version}")))
+    });
     match (pr, versions.is_empty()) {
-        (Some(n), _) => findings.pending.push(format!(
-            "winget: {version} waiting in microsoft/winget-pkgs#{n}"
-        )),
+        (Some(pr), _) => {
+            let status = winget::status(pr, days::today());
+            let line = format!(
+                "winget: {version} in {}#{}: {}",
+                winget::REPO,
+                pr["number"],
+                status.text
+            );
+            if status.yours {
+                findings.problems.push(line);
+            } else {
+                findings.pending.push(line);
+            }
+        }
         (None, true) => findings.problems.push(format!(
             "winget: {id} isn't in winget-pkgs; submit the first version with komac"
         )),
@@ -428,7 +437,20 @@ mod tests {
         fake.answer("GET", search, 200, &pr("New version: me.app version 1.2.0"));
         assert_eq!(
             check().1,
-            ["winget: 1.2.0 waiting in microsoft/winget-pkgs#9"]
+            ["winget: 1.2.0 in microsoft/winget-pkgs#9: waiting for winget's validation"]
+        );
+        let mut asks = pr("New version: me.app version 1.2.0");
+        asks["items"][0]["labels"] = json!([{ "name": "Changes-Requested" }]);
+        fake.answer("GET", search, 200, &asks);
+        assert_eq!(
+            check(),
+            (
+                vec![
+                    "winget: 1.2.0 in microsoft/winget-pkgs#9: look into Changes-Requested"
+                        .to_owned()
+                ],
+                Vec::new()
+            )
         );
         fake.answer(
             "GET",

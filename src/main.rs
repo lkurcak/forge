@@ -20,6 +20,7 @@ mod runs;
 mod stale;
 mod unmaintained;
 mod web;
+mod winget;
 mod workflow;
 mod yaml;
 
@@ -152,6 +153,17 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         timeout: i64,
     },
+    /// List your open pull requests in microsoft/winget-pkgs, and whose turn
+    /// each is.
+    ///
+    /// By its labels, one is either waiting for winget's reviewers or yours
+    /// to look into: when a label asks for that, or one forge doesn't know
+    /// turns up, or nothing has happened for two weeks. Shows what a person
+    /// wrote there last. Exits with 1 when one is yours.
+    Winget {
+        /// Repositories whose packages to list (default: all of the owner's).
+        repos: Vec<String>,
+    },
     /// List open issues and PRs in any owned repo that have gone quiet.
     Stale {
         /// Days without activity before one counts as quiet.
@@ -188,6 +200,10 @@ fn run() -> Result<ExitCode> {
         return web::run(&select(&manifest, repos)?, !repos.is_empty());
     }
     let gh = Gh::new(&manifest.owner)?;
+    if let Command::Winget { repos } = &cli.command {
+        select(&manifest, repos)?;
+        return winget::run(&gh, &manifest.owner, repos);
+    }
     manifest.fetch_workflows(|caller, uses| SharedWorkflow::fetch(&gh, caller, uses))?;
     if matches!(cli.command, Command::Check { .. } | Command::Bump { .. }) {
         manifest.fetch_pins(&gh)?;
@@ -225,6 +241,7 @@ fn run() -> Result<ExitCode> {
             unreachable!("handled before loading a manifest")
         }
         Command::Web { .. } => unreachable!("handled before reading GitHub"),
+        Command::Winget { .. } => unreachable!("handled before reading workflows"),
     };
     // Where GitHub stopped the command, that's what the run ends with.
     match gh.limit() {
