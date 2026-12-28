@@ -117,6 +117,9 @@ rulesets = ["protect-default-branch"]
   - `require-pr-title`: the shared PR title check must pass
   - `protect-release-tags`: no deleting or moving `vX.Y.Z` tags
 
+  `forge check` reports a public repo none of whose rulesets is for a branch,
+  as its default branch can then be force-pushed.
+
   A `rulesets/NAME.json` next to the manifest adds a ruleset, or replaces a
   built-in one, with a body in the
   [REST API shape](https://docs.github.com/en/rest/repos/rules).

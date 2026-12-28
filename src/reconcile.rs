@@ -105,6 +105,7 @@ pub fn reconcile(gh: &Gh, manifest: &Manifest, repo: &Repo, mode: Mode) -> Outco
 
     actions_drift(gh, mode, &base, &repo.actions, public, &mut outcome);
 
+    outcome.manual.extend(unprotected_branches(&needs, public));
     let protected = public || manifest.private_protection;
     if protected {
         let mut rulesets = needs.rulesets.clone();
@@ -530,6 +531,16 @@ fn object_drift(
         gh.api(method, path, Some(&expected))?;
     }
     Ok(drift)
+}
+
+/// What others clone and install from a public repo is its default branch, and
+/// rulesets are free there: one of them has to be for a branch, or it can be
+/// force-pushed. Only reported, as which one is for the manifest to say.
+fn unprotected_branches(needs: &Needs, public: bool) -> Option<String> {
+    let none = public && needs.rulesets.iter().all(|r| r.body["target"] == "tag");
+    none.then(|| {
+        "public, and no ruleset of its is for a branch: give it protect-default-branch".to_owned()
+    })
 }
 
 fn rulesets_drift(
@@ -1155,6 +1166,25 @@ mod tests {
     }
 
     const RULESETS: &str = "repos/me/app/rulesets?includes_parents=false&per_page=100";
+
+    #[test]
+    fn a_public_repo_needs_a_ruleset_on_a_branch() {
+        let reported = |public, targets: &[&str]| {
+            let rulesets = targets.iter().map(|target| Ruleset {
+                name: (*target).to_owned(),
+                body: json!({ "target": target }),
+            });
+            let needs = Needs {
+                rulesets: rulesets.collect(),
+                ..Needs::default()
+            };
+            unprotected_branches(&needs, public).is_some()
+        };
+        assert!(reported(true, &[]));
+        assert!(reported(true, &["tag"]));
+        assert!(!reported(true, &["tag", "branch"]));
+        assert!(!reported(false, &[]));
+    }
 
     #[test]
     fn rulesets_are_made_or_brought_in_line() {
