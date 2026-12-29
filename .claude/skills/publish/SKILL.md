@@ -102,7 +102,8 @@ try `rust-release.yml` where there's nothing left to publish, on auburn's latest
 
 For an incompatible change (renamed or removed input), point the workflow's entry in the
 manifest's `[workflows]` at `v2`; `forge check` then lists every repo still calling `v1`, to
-migrate one by one.
+migrate one by one. Do that before the change is merged here: while every entry is at `v1`, the
+weekly tidy (forge-config's `merge.py`) moves `v1` to `main` whenever the workflows have changed.
 
 Targets are the workflow's `{INPUT}_TARGETS` env lists, which forge reads too. Runners per
 target are picked in its `verify` job; a new target may need a line there.
