@@ -8,9 +8,7 @@
 //! from a hijacked account has mostly been found.
 //!
 //! Repos are cloned into forge's cache directory and kept there, build cache
-//! and all, for the next run. A path dependency leading out of the repo, like
-//! `../../libs/x`, is cloned from the owner's repo named like its last part,
-//! to where the path expects it.
+//! and all, for the next run.
 //!
 //! It also names the crates each repo locks that nobody maintains any more.
 
@@ -25,9 +23,7 @@ use anyhow::{Context, Result, bail};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::Value;
-use toml::Table;
 
-use crate::cargo::{dependency_paths, normalize};
 use crate::gh::{Gh, NewPr, Status};
 use crate::http::{Limit, says};
 use crate::lock::all_but_moved_back;
@@ -296,8 +292,6 @@ fn update(
 ) -> Result<(Update, Done)> {
     let dir = root.join(&target.full);
     let head = checkout(gh, &target.full, &target.branch, &dir)?;
-    let owner = target.full.split('/').next().unwrap_or_default();
-    fetch_path_dependencies(gh, owner, &dir, root)?;
 
     let lock = dir.join("Cargo.lock");
     let before = fs::read_to_string(&lock).context("reading Cargo.lock")?;
@@ -580,103 +574,6 @@ fn checkout(gh: &Gh, repo: &str, branch: &str, dir: &Path) -> Result<String> {
     Ok(gh.git(dir, &["rev-parse", "HEAD"])?.trim().to_owned())
 }
 
-/// Clones the path dependencies leading out of `dir`, and out of those in
-/// turn, from `owner`'s repos named like each path's last part. They must
-/// land inside `root`, forge's own directory.
-fn fetch_path_dependencies(gh: &Gh, owner: &str, dir: &Path, root: &Path) -> Result<()> {
-    let mut queue = vec![dir.to_owned()];
-    let mut seen = BTreeSet::new();
-    while let Some(dir) = queue.pop() {
-        for (manifest, path) in outside_paths(&dir)? {
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let from = || format!("{}: path dependency {}", manifest.display(), path.display());
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .with_context(from)?;
-            if !path.starts_with(root) {
-                bail!("{}, which leads out of {}", from(), root.display());
-            }
-            let repo = format!("{owner}/{name}");
-            let info = gh
-                .get(&format!("repos/{repo}"))
-                .with_context(|| format!("{}, from {repo}", from()))?;
-            let branch = info["default_branch"]
-                .as_str()
-                .context("no default branch")?;
-            checkout(gh, &repo, branch, &path)?;
-            queue.push(path);
-        }
-    }
-    Ok(())
-}
-
-/// The path dependencies of `dir`'s Cargo workspace that lead out of it,
-/// resolved, with the manifest naming each. Follows workspace members and
-/// path dependencies inside `dir`.
-fn outside_paths(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let mut queue = vec![dir.join("Cargo.toml")];
-    let mut seen = BTreeSet::new();
-    let mut found = Vec::new();
-    while let Some(manifest) = queue.pop() {
-        if !seen.insert(manifest.clone()) {
-            continue;
-        }
-        // A missing one is cargo's to report.
-        let Ok(text) = fs::read_to_string(&manifest) else {
-            continue;
-        };
-        let table: Table = text
-            .parse()
-            .with_context(|| format!("parsing {}", manifest.display()))?;
-        let here = manifest.parent().unwrap_or(dir);
-        for member in members(&table, here)? {
-            queue.push(member.join("Cargo.toml"));
-        }
-        for path in dependency_paths(&table) {
-            let path = normalize(&here.join(path));
-            if path.starts_with(dir) {
-                queue.push(path.join("Cargo.toml"));
-            } else {
-                found.push((manifest.clone(), path));
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// The directories of a workspace's members, in `here`. A member ending in
-/// `/*` is every directory in its parent with a Cargo.toml.
-fn members(manifest: &Table, here: &Path) -> Result<Vec<PathBuf>> {
-    let members = manifest
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(toml::Value::as_str);
-    let mut dirs = Vec::new();
-    for member in members {
-        match member.strip_suffix("/*") {
-            Some(parent) => {
-                let parent = here.join(parent);
-                for entry in fs::read_dir(&parent)
-                    .with_context(|| format!("listing {}", parent.display()))?
-                {
-                    let path = entry?.path();
-                    if path.join("Cargo.toml").exists() {
-                        dirs.push(path);
-                    }
-                }
-            }
-            None => dirs.push(here.join(member)),
-        }
-    }
-    Ok(dirs)
-}
-
 /// The packages the workspace's members depend on by name.
 fn direct_dependencies(dir: &Path) -> Result<BTreeSet<String>> {
     let out = cargo(dir, &["metadata", "--no-deps", "--format-version", "1"])
@@ -911,37 +808,6 @@ toml v1.2.3+spec-1.1.0 (*)
                 ("serde_derive", "1.0.230"),
                 ("toml", "1.2.3+spec-1.1.0"),
             ]
-        );
-    }
-
-    #[test]
-    fn finds_paths_leading_out_of_the_workspace() {
-        let dir = std::env::temp_dir().join(format!("forge-deps-{}", std::process::id()));
-        let repo = dir.join("me/game");
-        fs::create_dir_all(repo.join("crates/client")).unwrap();
-        fs::create_dir_all(repo.join("crates/core")).unwrap();
-        fs::create_dir_all(repo.join("crates/notes")).unwrap();
-        fs::write(
-            repo.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\"]\n",
-        )
-        .unwrap();
-        fs::write(
-            repo.join("crates/client/Cargo.toml"),
-            "[dependencies]\ncore = { path = \"../core\" }\ncmd = { path = \"../../../../libs/cmd\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            repo.join("crates/core/Cargo.toml"),
-            "[dependencies]\nserde = \"1\"\n",
-        )
-        .unwrap();
-        let found = outside_paths(&repo).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(
-            found,
-            [(repo.join("crates/client/Cargo.toml"), dir.join("libs/cmd"))]
         );
     }
 
