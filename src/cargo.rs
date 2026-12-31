@@ -173,7 +173,7 @@ impl Workspace {
 
 /// The `path` of every dependency a manifest declares: for any target, in
 /// `[workspace.dependencies]`, or patching another source.
-pub fn dependency_paths(manifest: &Table) -> Vec<&str> {
+fn dependency_paths(manifest: &Table) -> Vec<&str> {
     const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
     fn table(value: Option<&toml::Value>) -> Option<&Table> {
         value.and_then(toml::Value::as_table)
@@ -206,9 +206,8 @@ pub fn dependency_paths(manifest: &Table) -> Vec<&str> {
         .collect()
 }
 
-/// `path` with `.` and `..` resolved without asking the file system, since
-/// it may not exist yet.
-pub fn normalize(path: &Path) -> PathBuf {
+/// `path` with `.` and `..` resolved without asking the file system.
+fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {

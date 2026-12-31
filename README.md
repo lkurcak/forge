@@ -378,9 +378,7 @@ security updates still cover vulnerabilities between runs.
 Repos are cloned into `forge/repos/OWNER/REPO` in the cache directory
 (`$XDG_CACHE_HOME`, else `~/.cache`; `%LOCALAPPDATA%` on Windows) and kept
 there, build cache and all, so later runs build incrementally. The checks'
-output goes to `forge/logs/REPO.log`. A path dependency leading out of the
-repo, like `../../libs/x`, is cloned from the owner's repo `x`, to where the
-path expects it.
+output goes to `forge/logs/REPO.log`.
 
 ```toml
 [deps]

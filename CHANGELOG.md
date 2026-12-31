@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- `forge deps` no longer clones a path dependency that leads out of its repo,
+  like `../../libs/x`, from the owner's repo `x`. No repo had one. One that
+  does now fails `cargo update`, which finds nothing at the path.
+
 ## [0.25.0] - 2026-12-28
 
 ### Added
