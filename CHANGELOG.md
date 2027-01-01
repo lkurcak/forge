@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2027-01-01
+
+### Changed
+
+- `forge land` says `merged as 1234567, with no checks` of a pull request that
+  nothing checked: no run started within a minute, or every one was skipped,
+  and there was no commit status.
+
 ### Removed
 
 - `forge deps` no longer clones a path dependency that leads out of its repo,
