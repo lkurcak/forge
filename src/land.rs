@@ -76,7 +76,8 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
         };
         if in_clone {
             let pr = gh.get(&format!("repos/{repo}/pulls/{number}"))?;
-            unpushed(&gh, pr["head"]["ref"].as_str().unwrap_or_default())?;
+            let head = pr["head"]["ref"].as_str().unwrap_or_default();
+            unpushed(&gh, Path::new("."), head)?;
         }
         Ok(number)
     })?;
@@ -113,7 +114,6 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
 
     match outcome {
         Ok(merged) => {
-            let sha = merged.sha.get(..7).unwrap_or(&merged.sha);
             let local = if in_clone {
                 match pull(&gh, &merged) {
                     Ok(done) => format!("; {done}"),
@@ -122,7 +122,7 @@ pub fn run(target: Option<&str>, timeout_minutes: i64) -> Result<ExitCode> {
             } else {
                 String::new()
             };
-            println!("✓ {name} merged as {sha}{local}");
+            println!("✓ {name} {}{local}", merged.describe());
             Ok(ExitCode::SUCCESS)
         }
         Err(why) => {
@@ -229,19 +229,19 @@ fn find_pr(gh: &Gh, repo: &str, owner: &str, branch: &str) -> Result<u64> {
         .with_context(|| format!("no pull request from {branch} in {repo}; open one first"))
 }
 
-/// Fails if the clone is on the PR's branch with commits that aren't pushed:
-/// they'd be left out of the merge.
-fn unpushed(gh: &Gh, head: &str) -> Result<()> {
-    if git(&["branch", "--show-current"])? != head {
+/// Fails if the clone in `dir` is on the PR's branch with commits that aren't
+/// pushed: they'd be left out of the merge.
+fn unpushed(gh: &Gh, dir: &Path, head: &str) -> Result<()> {
+    if git_in(dir, &["branch", "--show-current"])? != head {
         return Ok(());
     }
-    match gh.git(Path::new("."), &["fetch", "origin", head]) {
+    match gh.git(dir, &["fetch", "origin", head]) {
         Err(err) if Limit::of(&err).is_some() => return Err(err),
         // A branch already merged and deleted has nothing to compare with.
         Err(_) => return Ok(()),
         Ok(_) => {}
     }
-    let ahead = git(&["rev-list", "--count", "FETCH_HEAD..HEAD"])?;
+    let ahead = git_in(dir, &["rev-list", "--count", "FETCH_HEAD..HEAD"])?;
     if ahead != "0" {
         bail!("{head} has {ahead} commits not pushed, which the merge would leave out: push them");
     }
@@ -261,6 +261,21 @@ struct Merged {
     base: String,
     head: String,
     head_sha: String,
+    /// Whether it was merged here with nothing having checked it.
+    unchecked: bool,
+}
+
+impl Merged {
+    /// For the last line, to follow the PR's name.
+    fn describe(&self) -> String {
+        let sha = self.sha.get(..7).unwrap_or(&self.sha);
+        let unchecked = if self.unchecked {
+            ", with no checks"
+        } else {
+            ""
+        };
+        format!("merged as {sha}{unchecked}")
+    }
 }
 
 /// Looks at the PR and its checks, and merges it once they've passed.
@@ -270,14 +285,17 @@ fn look(gh: &Gh, repo: &str, number: u64, start: i64) -> Result<Look> {
     let base = pr["base"]["ref"].as_str().unwrap_or_default().to_owned();
     let head = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
     let sha = pr["head"]["sha"].as_str().unwrap_or_default().to_owned();
-    let merged = |merge_sha: String| Merged {
-        sha: merge_sha,
-        base: base.clone(),
-        head: head.clone(),
-        head_sha: sha.clone(),
+    let merged = |merge_sha: &Value, unchecked: bool| {
+        Look::Merged(Merged {
+            sha: merge_sha.as_str().unwrap_or_default().to_owned(),
+            base: base.clone(),
+            head: head.clone(),
+            head_sha: sha.clone(),
+            unchecked,
+        })
     };
     if pr["merged"] == true {
-        return Ok(Look::Merged(merged(text("merge_commit_sha"))));
+        return Ok(merged(&pr["merge_commit_sha"], false));
     }
     if pr["state"] != "open" {
         return Ok(Look::Failed("was closed without merging".to_owned()));
@@ -305,7 +323,7 @@ fn look(gh: &Gh, repo: &str, number: u64, start: i64) -> Result<Look> {
             "failed its checks:{}",
             failed.list(gh, repo)
         ))),
-        Checks::Passed => {
+        Checks::Passed { any } => {
             // A push GitHub took but hasn't moved the PR to yet: merging now
             // would leave it out.
             let head_repo = pr["head"]["repo"]["full_name"].as_str().unwrap_or(repo);
@@ -319,22 +337,24 @@ fn look(gh: &Gh, repo: &str, number: u64, start: i64) -> Result<Look> {
                 Some(&json!({ "merge_method": "squash", "sha": sha })),
             );
             match merge {
-                Ok(done) => Ok(Look::Merged(merged(
-                    done["sha"].as_str().unwrap_or_default().to_owned(),
-                ))),
+                Ok(done) => Ok(merged(&done["sha"], !any)),
                 Err(err) => {
                     // Merged meanwhile, by auto-merge, say.
                     let now = gh.get(&format!("repos/{repo}/pulls/{number}"))?;
                     if now["merged"] == true {
-                        let sha = now["merge_commit_sha"].as_str().unwrap_or_default();
-                        return Ok(Look::Merged(merged(sha.to_owned())));
+                        return Ok(merged(&now["merge_commit_sha"], !any));
                     }
                     match Refusal::of(&err) {
                         // Its head moved: look again.
                         Some(r) if r.status == 409 => Ok(Look::Waiting(Waiting::default())),
                         Some(r) if matches!(r.status, 403 | 405 | 422) => {
+                            let checks = if any {
+                                "passed its checks, but"
+                            } else {
+                                "had no checks, and"
+                            };
                             Ok(Look::Failed(format!(
-                                "passed its checks, but GitHub won't merge it: {}",
+                                "{checks} GitHub won't merge it: {}",
                                 r.message.split_whitespace().collect::<Vec<_>>().join(" ")
                             )))
                         }
@@ -360,6 +380,11 @@ struct Run {
 impl Run {
     fn failed(&self) -> bool {
         self.completed && !PASSED.contains(&self.conclusion.as_str())
+    }
+
+    /// Whether none of its jobs ran, as a private repo's title check.
+    fn skipped(&self) -> bool {
+        self.completed && self.conclusion == "skipped"
     }
 }
 
@@ -416,7 +441,11 @@ enum Checks {
     /// For these, or for the checks to appear.
     Waiting(Waiting),
     Failed(Waiting),
-    Passed,
+    /// None failed. `any` is whether there was one to pass: a status, or a
+    /// run that wasn't skipped.
+    Passed {
+        any: bool,
+    },
 }
 
 /// Runs and statuses not done, or that failed.
@@ -503,6 +532,7 @@ impl Waiting {
 fn checks(runs: Vec<Run>, statuses: Vec<Status>, now: i64, appear_by: i64) -> Checks {
     let first = runs.iter().filter_map(|r| r.created).min();
     let none = runs.is_empty();
+    let any = !statuses.is_empty() || !runs.iter().all(Run::skipped);
     let failed_status = |s: &Status| s.state == "failure" || s.state == "error";
     if runs.iter().any(Run::failed) || statuses.iter().any(failed_status) {
         return Checks::Failed(Waiting {
@@ -525,7 +555,7 @@ fn checks(runs: Vec<Run>, statuses: Vec<Status>, now: i64, appear_by: i64) -> Ch
     if !pending.runs.is_empty() || !pending.statuses.is_empty() || settling {
         return Checks::Waiting(pending);
     }
-    Checks::Passed
+    Checks::Passed { any }
 }
 
 /// Brings the clone up to date with the merge: switches from the PR's
@@ -631,8 +661,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::http::Limits;
     use crate::http::fake::Fake;
+    use crate::http::{Http, Limits, Request, Response};
 
     #[test]
     fn reads_remotes() {
@@ -706,7 +736,7 @@ mod tests {
         ));
         assert!(matches!(
             checks(vec![], vec![], at + 60, at + 60),
-            Checks::Passed
+            Checks::Passed { any: false }
         ));
     }
 
@@ -737,7 +767,7 @@ mod tests {
         ));
         assert!(matches!(
             checks(done(), vec![], CREATED + SETTLE, 0),
-            Checks::Passed
+            Checks::Passed { any: true }
         ));
     }
 
@@ -775,29 +805,262 @@ mod tests {
 
     const PR: &str = "repos/me/app/pulls/1";
     const RUNS: &str = "repos/me/app/actions/runs?head_sha=c1&per_page=100";
+    const STATUS: &str = "repos/me/app/commits/c1/status";
     const TIP: &str = "repos/me/app/git/ref/heads/fix";
+
+    /// The pull request as GitHub has it, with these fields too.
+    fn pr(with: &Value) -> Value {
+        let mut pr = json!({
+            "state": "open",
+            "updated_at": "2026-12-10T12:00:00Z",
+            "base": { "ref": "main" },
+            "head": { "ref": "fix", "sha": "c1", "repo": { "full_name": "me/app" } },
+        });
+        let fields = with.as_object().unwrap().clone();
+        pr.as_object_mut().unwrap().extend(fields);
+        pr
+    }
 
     /// A GitHub with a pull request that's passed its checks.
     fn passed() -> Arc<Fake> {
         let fake = Fake::new(&[
-            (
-                PR,
-                json!({
-                    "state": "open",
-                    "updated_at": "2026-12-10T12:00:00Z",
-                    "base": { "ref": "main" },
-                    "head": { "ref": "fix", "sha": "c1", "repo": { "full_name": "me/app" } },
-                }),
-            ),
+            (PR, pr(&json!({}))),
             (
                 RUNS,
                 json!({ "workflow_runs": [run(1, 7, "completed", Some("success"))] }),
             ),
-            ("repos/me/app/commits/c1/status", json!({ "statuses": [] })),
+            (STATUS, json!({ "statuses": [] })),
             (TIP, json!({ "object": { "sha": "c1" } })),
         ]);
         fake.answer("PUT", &format!("{PR}/merge"), 200, &json!({ "sha": "m1" }));
         fake
+    }
+
+    /// `passed()`, with this answer to a read in place of its own.
+    fn passed_but(path: &str, answer: &Value) -> Arc<Fake> {
+        let fake = passed();
+        fake.answer("GET", path, 200, answer);
+        fake
+    }
+
+    fn with_runs(runs: &[Value]) -> Arc<Fake> {
+        passed_but(RUNS, &json!({ "workflow_runs": runs }))
+    }
+
+    /// Sets the one status of `fake`'s commit.
+    fn set_status(fake: &Fake, state: &str) {
+        let status = json!({ "context": "deploy", "state": state, "target_url": "https://ci/1" });
+        fake.answer("GET", STATUS, 200, &json!({ "statuses": [status] }));
+    }
+
+    /// What one look at the pull request comes to, in the words a user gets.
+    fn found(gh: &Gh, start: i64) -> String {
+        match look(gh, "me/app", 1, start) {
+            Ok(Look::Waiting(waiting)) => format!("waiting for {}", waiting.describe()),
+            Ok(Look::Merged(merged)) => merged.describe(),
+            Ok(Look::Failed(why)) => why,
+            Err(err) => format!("error: {err:#}"),
+        }
+    }
+
+    /// Takes one look, which should find `expected` and write nothing.
+    #[track_caller]
+    fn leaves(fake: &Arc<Fake>, start: i64, expected: &str) {
+        assert_eq!(found(&fake.gh(), start), expected);
+        assert_eq!(fake.written(), [""; 0], "{expected}");
+    }
+
+    /// Takes one look, which should ask for the merge, of the commit whose
+    /// checks it read, and find `expected`.
+    #[track_caller]
+    fn asks_to_merge(fake: &Arc<Fake>, gh: &Gh, expected: &str) {
+        assert_eq!(found(gh, 0), expected);
+        let merge = format!(r#"PUT {PR}/merge {{"merge_method":"squash","sha":"c1"}}"#);
+        assert_eq!(fake.written(), [merge], "{expected}");
+    }
+
+    #[test]
+    fn merges_what_passed() {
+        let fake = passed();
+        asks_to_merge(&fake, &fake.gh(), "merged as m1");
+        set_status(&fake, "success");
+        asks_to_merge(&fake, &fake.gh(), "merged as m1");
+    }
+
+    #[test]
+    fn says_when_nothing_checked_what_it_merged() {
+        let skipped = || run(1, 7, "completed", Some("skipped"));
+        for none in [vec![], vec![skipped()]] {
+            let fake = with_runs(&none);
+            asks_to_merge(&fake, &fake.gh(), "merged as m1, with no checks");
+            // A status is a check, whoever set it: `forge deps`, say.
+            set_status(&fake, "success");
+            asks_to_merge(&fake, &fake.gh(), "merged as m1");
+        }
+        let fake = with_runs(&[skipped(), run(2, 8, "completed", Some("success"))]);
+        asks_to_merge(&fake, &fake.gh(), "merged as m1");
+
+        let fake = with_runs(&[]);
+        fake.refuse("PUT", &format!("{PR}/merge"), 405, "\"ci\" is expected.");
+        let refused = "had no checks, and GitHub won't merge it: \"ci\" is expected.";
+        asks_to_merge(&fake, &fake.gh(), refused);
+    }
+
+    #[test]
+    fn leaves_a_pull_request_that_cant_merge() {
+        for (fields, why) in [
+            (
+                json!({ "draft": true, "mergeable": true, "mergeable_state": "draft" }),
+                "is a draft: mark it ready with `gh pr ready`",
+            ),
+            (
+                json!({ "mergeable": false, "mergeable_state": "dirty" }),
+                "conflicts with main: rebase it on main and push",
+            ),
+            (
+                json!({ "state": "closed", "merged": false }),
+                "was closed without merging",
+            ),
+        ] {
+            leaves(&passed_but(PR, &pr(&fields)), 0, why);
+        }
+    }
+
+    #[test]
+    fn leaves_one_merged_already() {
+        let merged = json!({ "state": "closed", "merged": true, "merge_commit_sha": "0123456789" });
+        leaves(&passed_but(PR, &pr(&merged)), 0, "merged as 0123456");
+    }
+
+    #[test]
+    fn leaves_one_whose_checks_arent_done() {
+        let passed_run = || run(1, 7, "completed", Some("success"));
+        let going = with_runs(&[passed_run(), run(2, 8, "in_progress", None)]);
+        leaves(&going, 0, "waiting for workflow 8");
+        let fake = passed();
+        set_status(&fake, "pending");
+        leaves(&fake, 0, "waiting for deploy");
+        // None yet, whether forge has just started or the branch was just
+        // pushed to.
+        let none = with_runs(&[]);
+        leaves(&none, days::now(), "waiting for checks to start");
+        let pushed = json!({ "updated_at": "2999-01-01T00:00:00Z" });
+        none.answer("GET", PR, 200, &pr(&pushed));
+        leaves(&none, 0, "waiting for checks to start");
+    }
+
+    #[test]
+    fn leaves_one_that_failed_a_check_and_links_to_it() {
+        let failed = || {
+            with_runs(&[
+                run(1, 7, "completed", Some("success")),
+                run(2, 8, "completed", Some("failure")),
+            ])
+        };
+        // A run that failed to start has no jobs.
+        let why = "failed its checks:\n    workflow 8: https://github.com/o/r/actions/runs/2";
+        leaves(&failed(), 0, why);
+        let fake = failed();
+        let job = |name: &str, conclusion: &str| {
+            json!({
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+                "html_url": format!("https://ci/{name}"),
+            })
+        };
+        fake.answer(
+            "GET",
+            "repos/me/app/actions/runs/2/jobs?per_page=100",
+            200,
+            &json!({ "jobs": [job("fmt", "success"), job("test", "timed_out")] }),
+        );
+        let why = "failed its checks:\n    test (timed out): https://ci/test";
+        leaves(&fake, 0, why);
+
+        for (state, how) in [("failure", ""), ("error", " (error)")] {
+            let fake = passed();
+            set_status(&fake, state);
+            let why = format!("failed its checks:\n    deploy{how}: https://ci/1");
+            leaves(&fake, 0, &why);
+        }
+    }
+
+    #[test]
+    fn waits_for_github_to_see_a_newer_commit() {
+        let newer = passed_but(TIP, &json!({ "object": { "sha": "c2" } }));
+        leaves(&newer, 0, "waiting for checks to start");
+    }
+
+    #[test]
+    fn says_why_github_wont_merge() {
+        for (status, found) in [
+            (409, "waiting for checks to start"),
+            (
+                403,
+                "passed its checks, but GitHub won't merge it: Not that one.",
+            ),
+            (
+                405,
+                "passed its checks, but GitHub won't merge it: Not that one.",
+            ),
+            (
+                422,
+                "passed its checks, but GitHub won't merge it: Not that one.",
+            ),
+            (
+                500,
+                "error: PUT repos/me/app/pulls/1/merge: Not that\none. (HTTP 500)",
+            ),
+        ] {
+            let fake = passed();
+            fake.refuse("PUT", &format!("{PR}/merge"), status, "Not that\none.");
+            asks_to_merge(&fake, &fake.gh(), found);
+        }
+    }
+
+    /// A GitHub whose auto-merge comes just before the merge it's asked for.
+    struct AutoMerge(Arc<Fake>);
+
+    impl Http for AutoMerge {
+        fn send(&self, request: &Request) -> Result<Response> {
+            if request.method == "PUT" {
+                let merged = json!({ "state": "closed", "merged": true, "merge_commit_sha": "m2" });
+                self.0.answer("GET", PR, 200, &pr(&merged));
+            }
+            self.0.send(request)
+        }
+
+        fn set_secret(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            unreachable!("landing sets no secret")
+        }
+    }
+
+    #[test]
+    fn says_its_merged_when_auto_merge_was_first() {
+        for status in [403, 405, 409, 422] {
+            let fake = passed();
+            fake.refuse("PUT", &format!("{PR}/merge"), status, "Merged already");
+            let gh = Gh::with(Box::new(AutoMerge(Arc::clone(&fake))), None);
+            asks_to_merge(&fake, &gh, "merged as m2");
+        }
+        let fake = with_runs(&[]);
+        fake.refuse("PUT", &format!("{PR}/merge"), 405, "Merged already");
+        let gh = Gh::with(Box::new(AutoMerge(Arc::clone(&fake))), None);
+        asks_to_merge(&fake, &gh, "merged as m2, with no checks");
+    }
+
+    #[test]
+    fn finds_the_newest_pull_request_of_a_branch() {
+        let prs = "repos/me/app/pulls?state=all&head=me:fix&per_page=1";
+        let fake = Fake::new(&[(prs, json!([{ "number": 7 }, { "number": 3 }]))]);
+        assert_eq!(find_pr(&fake.gh(), "me/app", "me", "fix").unwrap(), 7);
+        fake.answer("GET", prs, 200, &json!([]));
+        let none = find_pr(&fake.gh(), "me/app", "me", "fix").unwrap_err();
+        assert_eq!(
+            none.to_string(),
+            "no pull request from fix in me/app; open one first"
+        );
     }
 
     #[test]
@@ -902,6 +1165,13 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
+    /// Commits a new file named and holding `file`.
+    fn commit(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), file).unwrap();
+        setup_git(dir, &["add", file]);
+        setup_git(dir, &["commit", "-q", "-m", file]);
+    }
+
     /// A clone on main, with a worktree on the PR's branch `fix` and one on
     /// `next`, once the PR has been squash merged and fetched.
     struct Landed {
@@ -916,11 +1186,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
-            let commit = |dir: &Path, file: &str| {
-                std::fs::write(dir.join(file), file).unwrap();
-                setup_git(dir, &["add", file]);
-                setup_git(dir, &["commit", "-q", "-m", file]);
-            };
             setup_git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
             setup_git(&root, &["clone", "-q", &path("origin.git"), "clone"]);
             let clone = root.join("clone");
@@ -949,6 +1214,7 @@ mod tests {
                 base: "main".to_owned(),
                 head: "fix".to_owned(),
                 head_sha: setup_git(&fix, &["rev-parse", "HEAD"]),
+                unchecked: false,
             };
             Self {
                 root,
@@ -1028,5 +1294,19 @@ mod tests {
             None,
             "fix is deleted"
         );
+    }
+    #[test]
+    fn stops_at_commits_that_arent_pushed() {
+        let landed = Landed::new("land-unpushed");
+        let gh = Fake::new(&[]).gh();
+        let fix = landed.root.join("fix");
+        unpushed(&gh, &fix, "fix").unwrap();
+        commit(&fix, "three");
+        let err = unpushed(&gh, &fix, "fix").unwrap_err().to_string();
+        assert!(err.starts_with("fix has 1 commits not pushed"), "{err}");
+        // From another branch, or once GitHub has deleted the PR's, there's
+        // nothing to compare.
+        unpushed(&gh, &landed.clone, "fix").unwrap();
+        unpushed(&gh, &landed.root.join("next"), "next").unwrap();
     }
 }

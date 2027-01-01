@@ -71,7 +71,9 @@ worktree has checked out, it pulls the base there and detaches at it. It
 prints one line once the PR is merged; otherwise the failed jobs, or after
 `--timeout` minutes (45) the unfinished ones, each with its link, and exits
 with 1. The checks are the head commit's workflow runs and commit statuses,
-which it looks at every 30 seconds.
+which it looks at every 30 seconds. If none has started within a minute, or
+every run was skipped, it merges the PR all the same, and the line says that
+nothing checked it: `merged as 1234567, with no checks`.
 
 ## Manifest
 
